@@ -1,3 +1,4 @@
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -346,6 +347,154 @@ class ChatRepository:
                 events.append([dict(cr) for cr in ctx_rows])
             return events
 
+    @staticmethod
+    def _extract_year_month(sent_at: str) -> tuple[str | None, str | None]:
+        """Parse (YYYY, MM) from ISO or WhatsApp slash-separated timestamps."""
+        if not sent_at:
+            return None, None
+        s = str(sent_at).strip()
+        iso = re.match(r"^(\d{4})-(\d{2})-\d{2}", s)
+        if iso:
+            return iso.group(1), iso.group(2)
+
+        date_part = s.split()[0]
+        sep = "/" if "/" in date_part else "-" if "-" in date_part else None
+        if not sep:
+            return None, None
+        parts = date_part.split(sep)
+        if len(parts) < 3 or not all(p.isdigit() for p in parts[:3]):
+            return None, None
+
+        p0, p1, p2 = int(parts[0]), int(parts[1]), int(parts[2])
+        if len(parts[0]) == 4:
+            year = parts[0]
+            month = f"{p1:02d}"
+        else:
+            year = parts[2] if len(parts[2]) == 4 else f"20{p2:02d}"
+            # If first number > 12 it must be DD/MM/YY; otherwise WhatsApp US M/D/YY
+            month_num = p1 if p0 > 12 else p0
+            if not (1 <= month_num <= 12):
+                return None, None
+            month = f"{month_num:02d}"
+        return year, month
+
+    def get_conflict_samples_by_month(self, year=None, per_month_limit=4, radius=3):
+        """Return chronological {YYYY-MM: [segment, ...]} conflict windows."""
+        keywords = (
+            "marah", "kesel", "kecewa", "berantem", "debat", "maaf", "nangis",
+            "sedih", "salah", "fight", "sorry", "angry", "upset", "hurt",
+            "sad", "argument", "selesaikan", "masalah",
+        )
+        terms = [f"%{k}%" for k in keywords]
+        where_clause = " OR ".join(["LOWER(text) LIKE ?"] * len(keywords))
+        params = list(terms)
+        year_filter_sql = ""
+        if year:
+            year_filter_sql = " AND (sent_at LIKE ? OR sent_at LIKE ? OR sent_at LIKE ?)"
+            params.extend([f"{year}-%", f"%/{year} %", f"%/{year[-2:]} %"])
+
+        with self._connect() as c:
+            rows = c.execute(
+                f"""
+                SELECT id, sent_at, sender, text, import_id
+                FROM messages
+                WHERE ({where_clause}){year_filter_sql}
+                ORDER BY id ASC
+                """,
+                params,
+            ).fetchall()
+
+            by_month_hits: dict[str, list] = {}
+            for r in rows:
+                yr, mn = self._extract_year_month(r["sent_at"])
+                if not yr or not mn:
+                    continue
+                if year and yr != str(year):
+                    continue
+                ym = f"{yr}-{mn}"
+                by_month_hits.setdefault(ym, []).append(r)
+
+            result: dict[str, list[list[dict]]] = {}
+            for ym in sorted(by_month_hits.keys()):
+                hits = by_month_hits[ym]
+                # Score hits by length & pick evenly spaced anchors across the month
+                if len(hits) > per_month_limit:
+                    picked = []
+                    bucket_size = len(hits) / per_month_limit
+                    for i in range(per_month_limit):
+                        start = int(i * bucket_size)
+                        end = max(start + 1, int((i + 1) * bucket_size))
+                        bucket = hits[start:end]
+                        best = max(bucket, key=lambda row: len(row["text"] or ""))
+                        picked.append(best)
+                    hits = picked
+
+                events = []
+                seen_ids = set()
+                for r in hits:
+                    mid = r["id"]
+                    if mid in seen_ids:
+                        continue
+                    ctx_rows = c.execute(
+                        """
+                        SELECT id, sent_at, sender, text
+                        FROM messages
+                        WHERE import_id = ? AND id BETWEEN ? AND ?
+                        ORDER BY id ASC
+                        """,
+                        (r["import_id"], mid - radius, mid + radius),
+                    ).fetchall()
+                    seg = []
+                    for cr in ctx_rows:
+                        if cr["id"] in seen_ids:
+                            continue
+                        seen_ids.add(cr["id"])
+                        item = dict(cr)
+                        if item.get("text"):
+                            item["text"] = str(item["text"])[:200]
+                        seg.append(item)
+                    if seg:
+                        events.append(seg)
+                if events:
+                    result[ym] = events
+            return result
+
+    def get_timeline_samples_by_month(self, year=None, per_month_limit=14):
+        """Return chronological {YYYY-MM: [msg, ...]} high-signal messages."""
+        with self._connect() as c:
+            if year:
+                like_patterns = (f"{year}-%", f"%/{year} %", f"%/{year[-2:]} %")
+                rows = c.execute(
+                    "SELECT id, sent_at, sender, text FROM messages "
+                    "WHERE length(text) > 12 AND (sent_at LIKE ? OR sent_at LIKE ? OR sent_at LIKE ?) "
+                    "ORDER BY id ASC",
+                    like_patterns,
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT id, sent_at, sender, text FROM messages WHERE length(text) > 12 ORDER BY id ASC"
+                ).fetchall()
+
+        by_month: dict[str, list] = {}
+        for r in rows:
+            yr, mn = self._extract_year_month(r["sent_at"])
+            if not yr or not mn:
+                continue
+            if year and yr != str(year):
+                continue
+            ym = f"{yr}-{mn}"
+            by_month.setdefault(ym, []).append(r)
+
+        result: dict[str, list[dict]] = {}
+        for ym in sorted(by_month.keys()):
+            picked = self._pick_high_signal_buckets(by_month[ym], per_month_limit)
+            for item in picked:
+                if item.get("text"):
+                    item["text"] = str(item["text"])[:200]
+            if picked:
+                result[ym] = picked
+        return result
+
     def get_timeline_samples(self, limit=50, year=None):
         with self._connect() as c:
             if year:
@@ -612,21 +761,59 @@ class ChatRepository:
             row = c.execute("SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM messages").fetchone()
             return f"{row['cnt']}:{row['max_id']}"
 
-    def get_ai_cache(self, cache_key: str) -> str | None:
-        current_version = self.get_messages_version()
+    def get_month_version(self, ym: str) -> str:
+        """Compute a COUNT(*):MAX(id) fingerprint scoped strictly to one YYYY-MM month."""
+        if not ym or "-" not in ym:
+            return self.get_messages_version()
+        yr_str, mn_str = ym.split("-", 1)
+        if not (yr_str.isdigit() and mn_str.isdigit()):
+            return self.get_messages_version()
+        like_patterns = (f"{yr_str}-%", f"%/{yr_str} %", f"%/{yr_str[-2:]} %")
+        with self._connect() as c:
+            rows = c.execute(
+                "SELECT id, sent_at FROM messages WHERE sent_at LIKE ? OR sent_at LIKE ? OR sent_at LIKE ?",
+                like_patterns,
+            ).fetchall()
+        cnt = 0
+        max_id = 0
+        for r in rows:
+            yr, mn = self._extract_year_month(r["sent_at"])
+            if yr == yr_str and mn == mn_str:
+                cnt += 1
+                if r["id"] > max_id:
+                    max_id = r["id"]
+        return f"m:{ym}:{cnt}:{max_id}"
+
+    def get_ai_cache(self, cache_key: str, expected_version: str | None = None) -> str | None:
+        current_version = expected_version if expected_version is not None else self.get_messages_version()
         with self._connect() as c:
             row = c.execute(
                 "SELECT response_text, db_version FROM ai_cache WHERE cache_key = ?",
                 (cache_key,),
             ).fetchone()
-            if not row or row["db_version"] != current_version:
+            if not row:
+                return None
+            stored_ver = row["db_version"] or ""
+            # Treat any legacy global version as a miss when a per-month m: fingerprint is expected
+            if current_version.startswith("m:") and not stored_ver.startswith("m:"):
+                return None
+            if stored_ver != current_version:
                 return None
             return row["response_text"]
 
-    def set_ai_cache(self, cache_key: str, response_text: str) -> None:
+    def get_ai_cache_fallback(self, cache_key: str) -> str | None:
+        """Return any existing cached value regardless of version (read-only fallback on upstream failure)."""
+        with self._connect() as c:
+            row = c.execute(
+                "SELECT response_text FROM ai_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            return row["response_text"] if row and row["response_text"] else None
+
+    def set_ai_cache(self, cache_key: str, response_text: str, version: str | None = None) -> None:
         if not response_text:
             return
-        current_version = self.get_messages_version()
+        current_version = version if version is not None else self.get_messages_version()
         now_ts = int(time.time())
         with self._connect() as c:
             c.execute(

@@ -1,10 +1,13 @@
 import datetime
+import hashlib
 import hmac
 import json
 import logging
 import os
 import re
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +18,7 @@ from dotenv import load_dotenv
 from parsers.whatsapp_parser import WhatsAppParser
 from repository.chat_repository import ChatRepository
 from services.auth_service import AuthService, LETTER_SESSION_USER, SESSION_COOKIE_NAME
+from services.drive_service import DriveService
 from services.nvidia_client import NvidiaClient
 
 load_dotenv(override=True)
@@ -24,7 +28,7 @@ STATIC_DIR = (BASE_DIR / "static").resolve()
 PRIVATE_UPLOAD_DIR = (BASE_DIR / "data" / "uploads").resolve()
 LEGACY_STATIC_UPLOAD_DIR = (STATIC_DIR / "uploads").resolve()
 
-HOST = os.getenv("HOST", "127.0.0.1")
+HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
 TRUST_PROXY = os.getenv("TRUST_PROXY", "false").lower() == "true"
 COOKIE_SECURE_ENV = os.getenv("COOKIE_SECURE", "").lower()
@@ -241,6 +245,7 @@ class Handler(BaseHTTPRequestHandler):
     repo = None
     ai = None
     auth = None
+    drive = None
 
     # ---------------- SECURITY & HTTP HELPERS ----------------
 
@@ -547,6 +552,69 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect("/login")
             return self._json_error(401, "Authentication required")
 
+        # Protected Google Drive Scrapbook manifest (authenticated only)
+        if path == "/api/drive/manifest":
+            refresh = query_params.get("refresh", [""])[0] == "1"
+            manifest = self.drive.get_manifest(force_refresh=refresh)
+            return self._json(manifest)
+
+        # Protected Google Drive media proxy (authenticated, manifest-validated, thumb + Range)
+        if path.startswith("/api/drive-media/"):
+            file_id = path[len("/api/drive-media/"):].strip()
+            size = query_params.get("size", [""])[0].strip().lower()
+            entry = self.drive.get_file_entry(file_id)
+            if not entry:
+                return self._json_error(404, "Drive media not found")
+
+            range_header = self.headers.get("Range") if size != "thumb" else None
+            try:
+                resp, _ = self.drive.open_media_stream(
+                    file_id,
+                    size=size or None,
+                    range_header=range_header,
+                )
+            except KeyError:
+                return self._json_error(404, "Drive media not found")
+            except Exception as exc:
+                logging.warning("Drive media fetch failed for %s: %s", file_id, exc)
+                return self._json_error(502, "Could not load media from Google Drive")
+
+            try:
+                upstream_status = resp.status_code
+                if upstream_status not in (200, 206, 416):
+                    return self._json_error(502, "Upstream Google Drive media error")
+
+                content_type = resp.headers.get("Content-Type") or (
+                    "image/jpeg" if size == "thumb" else entry.get("mime_type") or "application/octet-stream"
+                )
+                content_length = resp.headers.get("Content-Length")
+                content_range = resp.headers.get("Content-Range")
+                cache_control = (
+                    "private, max-age=604800, immutable"
+                    if size == "thumb"
+                    else "private, max-age=86400"
+                )
+
+                self.send_response(upstream_status)
+                self.send_header("Content-Type", content_type)
+                if content_length:
+                    self.send_header("Content-Length", content_length)
+                if content_range:
+                    self.send_header("Content-Range", content_range)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", cache_control)
+                self._send_security_headers()
+                self.end_headers()
+
+                if upstream_status == 416:
+                    return
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk and not self._safe_write(chunk):
+                        break
+            finally:
+                resp.close()
+            return
+
         # Protected uploaded media endpoint
         if path.startswith("/api/media/"):
             raw_name = path[len("/api/media/"):]
@@ -650,30 +718,46 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     ai_recap = "AI recap is not available (API key not set or no messages found)."
 
-            stop_words = {
-                "dan", "yang", "di", "ke", "dari", "ini", "itu", "aku", "kamu", "ya", "ga",
-                "aja", "mau", "ada", "bisa", "kita", "udah", "lagi", "tapi", "gua", "lu",
-                "lo", "the", "and", "to", "of", "a", "in", "is", "i", "you", "it", "for",
-                "on", "that", "this", "me", "love", "sayang", "apa", "sih", "kok", "dulu",
-                "kalau", "kalo", "nih", "tahu", "tau", "media", "omitted", "sticker",
-                "image", "video", "audio", "document", "gif",
-            }
-            word_counts = {}
-            with self.repo._connect() as c:
-                like_patterns = (f"{year}-%", f"%/{year} %", f"%/{year[-2:]} %")
-                rows = c.execute(
-                    "SELECT text FROM messages WHERE sent_at LIKE ? OR sent_at LIKE ? OR sent_at LIKE ?",
-                    like_patterns,
-                ).fetchall()
-                for r in rows:
-                    if not r["text"]:
-                        continue
-                    words = re.findall(r"\b\w{3,15}\b", r["text"].lower())
-                    for w in words:
-                        if w not in stop_words and not w.isdigit():
-                            word_counts[w] = word_counts.get(w, 0) + 1
+            words_cache_key = f"recap_words:{year}"
+            cached_words_raw = None if refresh else self.repo.get_ai_cache(words_cache_key)
+            top_words_list = None
+            if cached_words_raw:
+                try:
+                    parsed_words = json.loads(cached_words_raw)
+                    if isinstance(parsed_words, list):
+                        top_words_list = parsed_words
+                except Exception:
+                    top_words_list = None
 
-            top_words = sorted(word_counts.items(), key=lambda x: x[1], reverse=True)[:15]
+            if top_words_list is None:
+                stop_words = {
+                    "dan", "yang", "di", "ke", "dari", "ini", "itu", "aku", "kamu", "ya", "ga",
+                    "aja", "mau", "ada", "bisa", "kita", "udah", "lagi", "tapi", "gua", "lu",
+                    "lo", "the", "and", "to", "of", "a", "in", "is", "i", "you", "it", "for",
+                    "on", "that", "this", "me", "love", "sayang", "apa", "sih", "kok", "dulu",
+                    "kalau", "kalo", "nih", "tahu", "tau", "media", "omitted", "sticker",
+                    "image", "video", "audio", "document", "gif",
+                }
+                word_counts = {}
+                with self.repo._connect() as c:
+                    like_patterns = (f"{year}-%", f"%/{year} %", f"%/{year[-2:]} %")
+                    rows = c.execute(
+                        "SELECT text FROM messages WHERE sent_at LIKE ? OR sent_at LIKE ? OR sent_at LIKE ?",
+                        like_patterns,
+                    ).fetchall()
+                    for r in rows:
+                        if not r["text"]:
+                            continue
+                        words = re.findall(r"\b\w{3,15}\b", r["text"].lower())
+                        for w in words:
+                            if w not in stop_words and not w.isdigit():
+                                word_counts[w] = word_counts.get(w, 0) + 1
+
+                top_words_list = [
+                    {"word": w, "count": cnt}
+                    for w, cnt in sorted(word_counts.items(), key=lambda x: x[1], reverse=True)[:15]
+                ]
+                self.repo.set_ai_cache(words_cache_key, json.dumps(top_words_list))
 
             return self._json({
                 "year": year,
@@ -681,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
                 "top_senders": raw_stats["top_senders"],
                 "monthly": monthly,
                 "hourly": hourly,
-                "top_words": [{"word": w, "count": c} for w, c in top_words],
+                "top_words": top_words_list,
                 "ai_recap": ai_recap,
             })
 
@@ -765,44 +849,189 @@ class Handler(BaseHTTPRequestHandler):
                 "ai_trivia": ai_trivia,
             })
 
-        # API - Conflict Summaries & Lessons
+        # API - Conflict Summaries & Lessons (Month-chunked map-reduce with per-month fingerprint cache)
         if path == "/api/growth":
+            year = query_params.get("year", [""])[0].strip() or None
+            if year and (len(year) != 4 or not year.isdigit()):
+                year = None
             refresh = query_params.get("refresh", [""])[0] == "1"
-            cache_key = "growth:all"
-            ai_growth = None if refresh else self.repo.get_ai_cache(cache_key)
-            if ai_growth is None:
-                samples = self.repo.get_conflict_samples(limit=30)
-                if self.ai.is_configured and samples:
-                    try:
-                        ai_growth = self.ai.generate_conflict_summaries(samples)
-                        if ai_growth and not ai_growth.startswith(("NVIDIA API Error:", "AI Analysis is unavailable", "Could not analyze")):
-                            self.repo.set_ai_cache(cache_key, ai_growth)
-                    except Exception:
-                        ai_growth = "Could not analyze disagreements right now."
+            by_month = self.repo.get_conflict_samples_by_month(year=year, per_month_limit=4, radius=3)
+
+            if not by_month:
+                return self._json({
+                    "ai_growth": "",
+                    "meta": {"months_total": 0, "months_cached": 0, "months_generated": 0, "months_failed": 0},
+                })
+
+            month_keys = sorted(by_month.keys())
+            month_versions = {ym: self.repo.get_month_version(ym) for ym in month_keys}
+            cached_results: dict[str, str] = {}
+            missing_months: list[str] = []
+            for ym in month_keys:
+                ck = f"growth_v2_chunk:{year or 'all'}:{ym}"
+                val = None if refresh else self.repo.get_ai_cache(ck, expected_version=month_versions[ym])
+                if val is not None:
+                    cached_results[ym] = val
                 else:
-                    ai_growth = "Growth summaries are unavailable (API key not set or no messages found)."
+                    missing_months.append(ym)
 
-            return self._json({"ai_growth": ai_growth})
+            months_generated = 0
+            months_failed = 0
+            if missing_months and self.ai.is_configured:
+                def _run_growth_month(ym_key):
+                    return ym_key, self.ai.generate_conflict_month_summary(ym_key, by_month[ym_key])
 
-        # API - Relationship Timeline
+                with ThreadPoolExecutor(max_workers=min(2, len(missing_months))) as pool:
+                    futures = [pool.submit(_run_growth_month, ym) for ym in missing_months]
+                    for fut in as_completed(futures):
+                        try:
+                            ym_key, (summary_md, is_ai) = fut.result()
+                        except Exception:
+                            months_failed += 1
+                            continue
+                        if is_ai and summary_md:
+                            self.repo.set_ai_cache(
+                                f"growth_v2_chunk:{year or 'all'}:{ym_key}",
+                                summary_md,
+                                version=month_versions[ym_key],
+                            )
+                            cached_results[ym_key] = summary_md
+                            months_generated += 1
+                        else:
+                            months_failed += 1
+            elif missing_months:
+                months_failed = len(missing_months)
+
+            # Read-only fallback to any existing cached row for failed months (never overwrites cache)
+            for ym in month_keys:
+                if ym not in cached_results:
+                    stale_val = (
+                        self.repo.get_ai_cache_fallback(f"growth_v2_chunk:{year or 'all'}:{ym}")
+                        or self.repo.get_ai_cache_fallback(f"growth_chunk:{year or 'all'}:{ym}")
+                    )
+                    if stale_val:
+                        cached_results[ym] = stale_val
+
+            sections = []
+            months_skipped = 0
+            for ym in month_keys:
+                raw_val = cached_results.get(ym, "").strip()
+                if not raw_val:
+                    continue
+                if raw_val.upper() == "NONE":
+                    months_skipped += 1
+                    continue
+                sections.append(NvidiaClient._normalize_growth_text(raw_val))
+
+            status = "warming" if months_failed > 0 else "ready"
+            meta = {
+                "status": status,
+                "months_total": len(month_keys),
+                "months_cached": len(month_keys) - len(missing_months),
+                "months_generated": months_generated,
+                "months_skipped": months_skipped,
+                "months_failed": months_failed,
+            }
+            logging.info(
+                "Growth Notebook (%s): status=%s total=%d cached=%d generated=%d skipped=%d failed=%d rendered=%d",
+                year or "all",
+                status,
+                meta["months_total"],
+                meta["months_cached"],
+                meta["months_generated"],
+                meta["months_skipped"],
+                meta["months_failed"],
+                len(sections),
+            )
+
+            closing_note = ""
+            if status == "ready" and sections and self.ai.is_configured:
+                summary_key = f"growth_v2_summary:{year or 'all'}"
+                combined_ver = "gs:" + hashlib.sha256(
+                    "|".join(f"{ym}={month_versions[ym]}" for ym in month_keys).encode("utf-8")
+                ).hexdigest()[:16]
+                cached_closing = None if refresh else self.repo.get_ai_cache(summary_key, expected_version=combined_ver)
+                if cached_closing is not None:
+                    closing_note = cached_closing
+                else:
+                    try:
+                        note_text, note_ok = self.ai.generate_growth_year_summary(year or "this year", sections)
+                        if note_ok and note_text:
+                            self.repo.set_ai_cache(summary_key, note_text, version=combined_ver)
+                            closing_note = note_text
+                    except Exception:
+                        closing_note = ""
+
+            if sections:
+                ai_growth = "\n\n".join(sections)
+            elif not self.ai.is_configured:
+                ai_growth = "Growth summaries are unavailable (API key not set)."
+            elif months_failed > 0:
+                ai_growth = "Your Growth Notebook notes are still warming up. Please check back in a moment."
+            else:
+                ai_growth = ""
+
+            return self._json({"ai_growth": ai_growth, "closing_note": closing_note, "meta": meta})
+
+        # API - Relationship Timeline (Month-chunked map-reduce with per-month fingerprint cache)
         if path == "/api/timeline":
             year = query_params.get("year", [""])[0].strip() or None
+            if year and (len(year) != 4 or not year.isdigit()):
+                year = None
             refresh = query_params.get("refresh", [""])[0] == "1"
-            cache_key = f"timeline:{year or 'all'}"
-            ai_timeline = None if refresh else self.repo.get_ai_cache(cache_key)
-            if ai_timeline is None:
-                samples = self.repo.get_timeline_samples(limit=50, year=year)
-                if self.ai.is_configured and samples:
-                    try:
-                        ai_timeline, is_ai = self.ai.generate_relationship_timeline_with_status(samples)
-                        if is_ai:
-                            self.repo.set_ai_cache(cache_key, ai_timeline)
-                    except Exception:
-                        ai_timeline = json.dumps(self.ai._fallback_timeline_from_samples(samples))
-                elif samples:
-                    ai_timeline = json.dumps(self.ai._fallback_timeline_from_samples(samples))
-                else:
-                    ai_timeline = json.dumps([])
+            by_month = self.repo.get_timeline_samples_by_month(year=year, per_month_limit=14)
+
+            if not by_month:
+                ai_timeline = json.dumps([])
+            else:
+                month_keys = sorted(by_month.keys())
+                month_versions = {ym: self.repo.get_month_version(ym) for ym in month_keys}
+                items_by_month: dict[str, dict] = {}
+                missing_months = []
+                for ym in month_keys:
+                    ck = f"timeline_chunk:{year or 'all'}:{ym}"
+                    cached_raw = None if refresh else self.repo.get_ai_cache(ck, expected_version=month_versions[ym])
+                    if cached_raw:
+                        try:
+                            parsed_item = json.loads(cached_raw)
+                            if isinstance(parsed_item, dict):
+                                items_by_month[ym] = parsed_item
+                                continue
+                        except Exception:
+                            pass
+                    missing_months.append(ym)
+
+                if missing_months:
+                    if self.ai.is_configured:
+                        def _run_timeline_month(ym_key):
+                            return ym_key, self.ai.generate_timeline_month_milestone(ym_key, by_month[ym_key])
+
+                        with ThreadPoolExecutor(max_workers=min(2, len(missing_months))) as pool:
+                            futures = [pool.submit(_run_timeline_month, ym) for ym in missing_months]
+                            for fut in as_completed(futures):
+                                try:
+                                    ym_key, (item, is_ai) = fut.result()
+                                except Exception:
+                                    item = None
+                                    is_ai = False
+                                    ym_key = None
+                                if ym_key and item:
+                                    items_by_month[ym_key] = item
+                                    if is_ai:
+                                        self.repo.set_ai_cache(
+                                            f"timeline_chunk:{year or 'all'}:{ym_key}",
+                                            json.dumps(item),
+                                            version=month_versions[ym_key],
+                                        )
+                    # Guarantee every month has an item even if an API call failed transiently
+                    for ym in month_keys:
+                        if ym not in items_by_month:
+                            fb = self.ai._fallback_timeline_month(ym, by_month[ym])
+                            if fb:
+                                items_by_month[ym] = fb
+
+                ordered_items = [items_by_month[ym] for ym in month_keys if ym in items_by_month]
+                ai_timeline = json.dumps(ordered_items)
 
             body = ai_timeline.encode("utf-8")
             self.send_response(200)
@@ -938,7 +1167,7 @@ class Handler(BaseHTTPRequestHandler):
                 logging.error("Guardian LLM error: NVIDIA_API_KEY is missing or unconfigured.")
                 return self._json_error(
                     503,
-                    "Guardian LLM is unconfigured: missing NVIDIA_API_KEY on the server.",
+                    "Ciki is unconfigured: missing NVIDIA_API_KEY on the server.",
                 )
 
             messages_for_llm = (
@@ -949,7 +1178,7 @@ class Handler(BaseHTTPRequestHandler):
                         "role": "user",
                         "content": (
                             "A visitor just approached the sealed chamber door. Greet them in character "
-                            "as the Little Guardian and ask if they carry the sealed letter."
+                            "as Ciki and ask if they carry the sealed letter."
                         ),
                     }
                 ]
@@ -970,7 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
                 })
             except Exception as exc:
                 logging.error("Guardian /login/chat error: %s", exc)
-                return self._json_error(502, "The Guardian is resting right now. Please try again in a moment.")
+                return self._json_error(502, "Ciki is resting right now. Please try again in a moment.")
 
         # Public Sealed-Letter Guardian login endpoint
         if path == "/decode-login":
@@ -999,7 +1228,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(
                     {
                         "ok": False,
-                        "error": "Only PNG or JPEG sealed letters are recognized by the Guardian.",
+                        "error": "Only PNG or JPEG sealed letters are recognized by Ciki.",
                     },
                     status=400,
                 )
@@ -1030,6 +1259,10 @@ class Handler(BaseHTTPRequestHandler):
 
             ai_client = self.ai or NvidiaClient()
             welcome_reply = ai_client.generate_unlocked_welcome(history)
+
+            # Background pre-warm any missing/stale months so Growth & Timeline open instantly
+            for yr in self.repo.get_available_years():
+                spawn_prewarm_journal_cache(yr)
 
             return self._json(
                 {
@@ -1067,7 +1300,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             question = str(data.get("question", "")).strip()
             if not question:
-                return self._json_error(400, "Please enter a question for the Guardian.")
+                return self._json_error(400, "Please enter a question for Ciki.")
             years = self.repo.get_available_years()
             latest_year = years[0] if years else "2026"
             year_stats = self.repo.get_recap_stats(latest_year) if years else None
@@ -1083,19 +1316,37 @@ class Handler(BaseHTTPRequestHandler):
             if not year or len(year) != 4 or not year.isdigit():
                 years = self.repo.get_available_years()
                 year = years[0] if years else "2026"
-            target_type = str(data.get("target_type") or "slide").strip()
-            target_key = str(data.get("target_key") or "0").strip()
+            target_type = re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("target_type") or "slide").strip())[:20] or "slide"
+            target_key = re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("target_key") or "0").strip())[:32] or "0"
             summary = data.get("summary")
             if not isinstance(summary, dict):
                 summary = {}
-            cache_key = f"guardian_explain:{year}:{target_type}:{target_key}"
+            summary_digest = hashlib.sha256(
+                json.dumps(summary, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:12]
+            cache_key = f"guardian_explain:{year}:{target_type}:{target_key}:{summary_digest}"
             explanation = self.repo.get_ai_cache(cache_key)
             if explanation is None:
                 ai_client = self.ai or NvidiaClient()
-                explanation = ai_client.explain_recap_slide(year, target_key, summary)
-                if ai_client.is_configured and explanation and "left plenty of clues here" not in explanation:
+                if target_type == "page":
+                    explanation = ai_client.explain_page(year, target_key, summary)
+                else:
+                    explanation = ai_client.explain_recap_slide(year, target_key, summary)
+                is_fallback = (
+                    not explanation
+                    or "left plenty of clues here" in explanation
+                    or "look around and see what Fakhri saved here for you" in explanation
+                    or "Fakhri kept the numbers, so let's see how you look on this one" in explanation
+                )
+                if ai_client.is_configured and not is_fallback:
                     self.repo.set_ai_cache(cache_key, explanation)
+            else:
+                explanation = NvidiaClient._clean_guide_reply(explanation)
             return self._json({"ok": True, "explanation": explanation, "state": "unlocked"})
+
+        if path == "/api/drive/refresh":
+            manifest = self.drive.get_manifest(force_refresh=True)
+            return self._json(manifest)
 
         if path == "/api/import/delete":
             import_id_raw = query_params.get("id", [""])[0]
@@ -1127,6 +1378,10 @@ class Handler(BaseHTTPRequestHandler):
             import_id = self.repo.create_import(filename, len(messages))
             self.repo.replace_messages_for_import(import_id, messages)
             stats = self.repo.get_stats()
+
+            # Pre-warm affected months in background after importing new chats
+            for yr in self.repo.get_available_years():
+                spawn_prewarm_journal_cache(yr)
 
             return self._json({
                 "stats": stats,
@@ -1186,7 +1441,7 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         media_file.unlink()
                     except Exception as e:
-                        print(f"Error removing file {media_file}: {e}")
+                        logging.warning("Error removing file %s: %s", media_file, e)
 
             return self._json({"ok": True})
 
@@ -1200,10 +1455,101 @@ def init_dependencies(db_path: str | None = None):
     Handler.repo = ChatRepository(db_path=resolved_db)
     Handler.ai = NvidiaClient()
     Handler.auth = AuthService(Handler.repo)
+    Handler.drive = DriveService()
+
+
+_PREWARM_LOCK = threading.Lock()
+_PREWARM_INFLIGHT: set[str] = set()
+
+
+def prewarm_journal_cache(year: str | None = None, refresh: bool = False) -> dict:
+    """Warm missing/stale per-month Growth Notebook and Love Timeline caches."""
+    repo = Handler.repo
+    ai = Handler.ai
+    if not repo or not ai or not ai.is_configured:
+        return {"skipped": True, "reason": "ai_not_configured"}
+
+    key = str(year or "all")
+    with _PREWARM_LOCK:
+        if key in _PREWARM_INFLIGHT:
+            return {"skipped": True, "reason": "already_running"}
+        _PREWARM_INFLIGHT.add(key)
+
+    summary = {"year": key, "growth_generated": 0, "timeline_generated": 0, "stopped_early": False}
+    try:
+        consecutive_failures = 0
+        growth_by_month = repo.get_conflict_samples_by_month(year=year, per_month_limit=4, radius=3)
+        for ym in sorted(growth_by_month.keys()):
+            ck = f"growth_v2_chunk:{key}:{ym}"
+            mv = repo.get_month_version(ym)
+            if not refresh and repo.get_ai_cache(ck, expected_version=mv) is not None:
+                continue
+            md, is_ai = ai.generate_conflict_month_summary(ym, growth_by_month[ym])
+            if is_ai and md:
+                repo.set_ai_cache(ck, md, version=mv)
+                summary["growth_generated"] += 1
+                consecutive_failures = 0
+            else:
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    logging.warning(
+                        "prewarm_journal_cache(%s): pausing after %d consecutive Growth failures to avoid API storm.",
+                        key,
+                        consecutive_failures,
+                    )
+                    summary["stopped_early"] = True
+                    return summary
+
+        consecutive_failures = 0
+        timeline_by_month = repo.get_timeline_samples_by_month(year=year, per_month_limit=14)
+        for ym in sorted(timeline_by_month.keys()):
+            ck = f"timeline_chunk:{key}:{ym}"
+            mv = repo.get_month_version(ym)
+            if not refresh and repo.get_ai_cache(ck, expected_version=mv) is not None:
+                continue
+            item, is_ai = ai.generate_timeline_month_milestone(ym, timeline_by_month[ym])
+            if is_ai and item:
+                repo.set_ai_cache(ck, json.dumps(item), version=mv)
+                summary["timeline_generated"] += 1
+                consecutive_failures = 0
+            else:
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    logging.warning(
+                        "prewarm_journal_cache(%s): pausing after %d consecutive Timeline failures to avoid API storm.",
+                        key,
+                        consecutive_failures,
+                    )
+                    summary["stopped_early"] = True
+                    break
+    except Exception as exc:
+        logging.warning("prewarm_journal_cache(%s) error: %s", key, exc)
+    finally:
+        with _PREWARM_LOCK:
+            _PREWARM_INFLIGHT.discard(key)
+    return summary
+
+
+def spawn_prewarm_journal_cache(year: str | None = None) -> None:
+    threading.Thread(
+        target=prewarm_journal_cache,
+        kwargs={"year": year, "refresh": False},
+        daemon=True,
+    ).start()
 
 
 def main():
+    import sys
+
     init_dependencies()
+    if "--prewarm" in sys.argv:
+        idx = sys.argv.index("--prewarm")
+        yr = sys.argv[idx + 1] if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit() else None
+        years = [yr] if yr else (Handler.repo.get_available_years() or [None])
+        for target_year in years:
+            print(f"[PREWARM] Warming journal cache for {target_year or 'all'}...")
+            print("[PREWARM]", prewarm_journal_cache(year=target_year))
+        return
     if Handler.auth.using_ephemeral_secret:
         print(
             "[SECURITY WARNING] SESSION_SECRET is not set (or < 32 chars) in .env. "
@@ -1225,6 +1571,11 @@ def main():
             "Run: .\\.venv\\Scripts\\python.exe manage_users.py add <username>"
         )
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    # Hosting-safe non-blocking background prewarm on server startup
+    for target_year in (Handler.repo.get_available_years() or []):
+        spawn_prewarm_journal_cache(target_year)
+    if Handler.drive and Handler.drive.is_configured:
+        Handler.drive.trigger_background_refresh()
     print(f"Running on http://{HOST}:{PORT}")
     server.serve_forever()
 

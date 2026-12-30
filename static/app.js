@@ -11,6 +11,7 @@ const state = {
     },
     selectedYear: null, // Active Memory Chamber Year (e.g. 2025)
     currentTab: "dashboard", // Current tab inside the Chamber
+    yearsLoadSeq: 0,
     guardianHostNote: null,
     usherTimer: null,
     ticketTeasers: {},
@@ -18,6 +19,8 @@ const state = {
     slideExplainSeq: 0,
     pageGuardianCache: {},
     pageExplainSeq: 0,
+    pageExplainTimer: null,
+    pageExplainController: null,
     inflightGuardian: {},
     endpointCache: {},
     inflightRequests: {},
@@ -46,12 +49,17 @@ const state = {
         typeInterval: null,
         resizeBound: false
     },
-    // Scrapbook Bulk Queue
+    // Scrapbook (Google Drive 2-level browser)
     scrapbook: {
         queue: [],
         memories: [],
         currentFilter: "all",
-        summaryTimer: null
+        summaryTimer: null,
+        driveManifest: null,
+        activeChapterId: null,
+        lightboxItems: [],
+        lightboxIndex: 0,
+        lightboxBound: false
     }
 };
 
@@ -126,8 +134,14 @@ async function loadAuthSession() {
 }
 
 async function logout() {
+    if (typeof showStatus === "function") {
+        showStatus("Signing out...", false);
+    }
     try {
-        await fetch("/api/auth/logout", { method: "POST" });
+        await Promise.race([
+            fetch("/api/auth/logout", { method: "POST", keepalive: true }),
+            new Promise((resolve) => setTimeout(resolve, 1000))
+        ]);
     } catch (e) {
         // Ignore network errors during logout redirect
     }
@@ -174,7 +188,7 @@ async function initApp() {
     });
 
     // Exit Chamber & Sign Out buttons
-    document.querySelector("#btn-exit-chamber").onclick = exitChamber;
+    document.querySelector("#btn-exit-chamber").onclick = () => exitChamber(true);
     const logoutHeader = document.querySelector("#btn-logout-header");
     if (logoutHeader) logoutHeader.onclick = logout;
     const logoutPortal = document.querySelector("#btn-logout-portal");
@@ -244,7 +258,39 @@ function buildPageSummary(tabId, extra = {}) {
     }
 }
 
-async function fetchGuardianExplanation({ year, targetType, targetKey, summary, cacheKey, timeoutMs = 7000 }) {
+function captureVisibleViewSnapshot(tabId, extra = {}) {
+    const tabEl = document.querySelector(`#tab-${tabId}`);
+    if (!tabEl) return {};
+    const headings = Array.from(tabEl.querySelectorAll("h2, h3"))
+        .map(el => (el.textContent || "").replace(/\s+/g, " ").trim())
+        .filter(Boolean)
+        .slice(0, 4);
+    let firstSnippet = "";
+    if (tabId === "timeline") {
+        firstSnippet = (tabEl.querySelector(".timeline-card h3")?.textContent || "").trim();
+    } else if (tabId === "growth") {
+        firstSnippet = (tabEl.querySelector("#diary-entries h3")?.textContent || "").trim();
+    } else if (tabId === "scrapbook") {
+        firstSnippet = (tabEl.querySelector(".drive-moment-title, .polaroid-title")?.textContent || "").trim();
+    }
+    return {
+        view: tabId,
+        rendered_headings: headings,
+        first_entry: firstSnippet.slice(0, 90),
+        item_count: extra.milestone_count ?? extra.memory_count ?? extra.entry_count ?? null
+    };
+}
+
+function hashSnapshotKey(obj) {
+    const raw = JSON.stringify(obj || {});
+    let h = 5381;
+    for (let i = 0; i < raw.length; i++) {
+        h = ((h << 5) + h) ^ raw.charCodeAt(i);
+    }
+    return (h >>> 0).toString(36);
+}
+
+async function fetchGuardianExplanation({ year, targetType, targetKey, summary, cacheKey, timeoutMs = 7000, signal = null }) {
     if (state.inflightGuardian[cacheKey]) {
         return state.inflightGuardian[cacheKey];
     }
@@ -252,6 +298,14 @@ async function fetchGuardianExplanation({ year, targetType, targetKey, summary, 
     const reqPromise = (async () => {
         const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
         const timerId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+        const onExternalAbort = () => { if (controller) controller.abort(); };
+        if (signal) {
+            if (signal.aborted) {
+                onExternalAbort();
+            } else {
+                signal.addEventListener("abort", onExternalAbort, { once: true });
+            }
+        }
 
         try {
             const res = await fetch("/api/guardian/explain", {
@@ -274,6 +328,7 @@ async function fetchGuardianExplanation({ year, targetType, targetKey, summary, 
                 .trim();
         } finally {
             if (timerId) clearTimeout(timerId);
+            if (signal) signal.removeEventListener("abort", onExternalAbort);
             delete state.inflightGuardian[cacheKey];
         }
     })();
@@ -284,11 +339,11 @@ async function fetchGuardianExplanation({ year, targetType, targetKey, summary, 
 
 function getInstantSlideLine(index, yr) {
     if (index === 0) {
-        return `Curtain's up on ${yr}—let's see what Fakhri and Ciciiii got up to this year ♥`;
+        return `Here's ${yr}, Ciciiii—let's see what you and Fakhri actually got up to.`;
     }
     const lastIdx = (state.recap.totalSlides || 7) - 1;
     if (index === lastIdx) {
-        return `*smirks playfully* End of the slideshow! Ready to step inside the chamber and inspect the details?`;
+        return `That wraps the recap. Head into the chamber whenever you want to look closer.`;
     }
     return null;
 }
@@ -328,14 +383,14 @@ async function explainSlideWithGuardian(index, data) {
         });
         if (seq !== state.slideExplainSeq) return;
 
-        const finalText = rawReply || `*tilts head softly* A closer look at slide ${index + 1} from ${yr}.`;
+        const finalText = rawReply || `A closer look at slide ${index + 1} from ${yr}.`;
 
         state.slideGuardianCache[cacheKey] = finalText;
         renderFormattedGuardianText(textEl, finalText, false);
     } catch (err) {
         console.warn("Guardian slide explain fallback:", err);
         if (seq === state.slideExplainSeq) {
-            renderFormattedGuardianText(textEl, `*tilts head softly* A closer look at this moment from ${yr}.`, false);
+            renderFormattedGuardianText(textEl, `A closer look at this moment from ${yr}.`, false);
         }
     }
 }
@@ -345,9 +400,23 @@ async function explainPageWithGuardian(tabId, extra = {}) {
     const textEl = document.querySelector("#guardian-host-text");
     if (!container || !textEl) return;
 
+    // Cancel any previous pending or in-flight page explanation
+    if (state.pageExplainTimer) {
+        clearTimeout(state.pageExplainTimer);
+        state.pageExplainTimer = null;
+    }
+    if (state.pageExplainController) {
+        state.pageExplainController.abort();
+        state.pageExplainController = null;
+    }
+
     const seq = ++state.pageExplainSeq;
     const yr = state.selectedYear || "portal";
-    const cacheKey = `${yr}:page:${tabId}`;
+    const summaryPayload = {
+        ...buildPageSummary(tabId, extra),
+        ...captureVisibleViewSnapshot(tabId, extra)
+    };
+    const cacheKey = `${yr}:page:${tabId}:${hashSnapshotKey(summaryPayload)}`;
 
     container.hidden = false;
 
@@ -356,29 +425,55 @@ async function explainPageWithGuardian(tabId, extra = {}) {
         return;
     }
 
-    typewriteUsherText("Loading...");
+    typewriteUsherText("Syncing with this page...");
 
-    try {
-        const rawReply = await fetchGuardianExplanation({
-            year: state.selectedYear || "",
-            targetType: "page",
-            targetKey: tabId,
-            summary: buildPageSummary(tabId, extra),
-            cacheKey
-        });
+    const dispatch = async () => {
         if (seq !== state.pageExplainSeq) return;
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        state.pageExplainController = controller;
+        try {
+            const rawReply = await fetchGuardianExplanation({
+                year: state.selectedYear || "",
+                targetType: "page",
+                targetKey: tabId,
+                summary: summaryPayload,
+                cacheKey,
+                signal: controller ? controller.signal : null
+            });
+            if (seq !== state.pageExplainSeq) return;
 
-        const finalText = rawReply || `*tilts head softly* Welcome to ${tabId}—take your time exploring.`;
-        state.pageGuardianCache[cacheKey] = finalText;
-        typewriteUsherText(finalText);
-    } catch (err) {
-        if (seq === state.pageExplainSeq) {
-            typewriteUsherText(`*tilts head softly* Here's your ${tabId} view—click around whenever you're ready.`);
+            const finalText = rawReply || `Welcome to ${tabId}—take your time exploring.`;
+            state.pageGuardianCache[cacheKey] = finalText;
+            typewriteUsherText(finalText);
+        } catch (err) {
+            if (err && err.name === "AbortError") return;
+            if (seq === state.pageExplainSeq) {
+                typewriteUsherText(`Here's your ${tabId} view—click around whenever you're ready.`);
+            }
+        } finally {
+            if (state.pageExplainController === controller) {
+                state.pageExplainController = null;
+            }
         }
+    };
+
+    // Debounce rapid navigation and wait for window load on first boot
+    const schedule = () => {
+        state.pageExplainTimer = setTimeout(() => {
+            state.pageExplainTimer = null;
+            dispatch();
+        }, 250);
+    };
+    if (document.readyState !== "complete") {
+        window.addEventListener("load", () => {
+            if (seq === state.pageExplainSeq) schedule();
+        }, { once: true });
+    } else {
+        schedule();
     }
 }
 
-function handleHashChange() {
+async function handleHashChange() {
     const hash = window.location.hash.replace("#", "") || "portal";
 
     if (hash === "portal") {
@@ -389,16 +484,44 @@ function handleHashChange() {
         document.querySelectorAll(".spa-tab-content").forEach(c => c.classList.remove("active"));
         document.querySelector("#tab-import").classList.add("active");
 
-        // Load admin & flashback panels
-        loadStats();
-        loadNostalgia();
-        explainPageWithGuardian("import");
+        // Load admin & flashback panels first, then sync Chamber Guide
+        Promise.allSettled([loadStats(), loadNostalgia()]).then(() => {
+            if ((window.location.hash.replace("#", "") || "portal") === "import") {
+                explainPageWithGuardian("import");
+            }
+        });
     } else {
         const validTabs = ["dashboard", "scrapbook", "growth", "arena", "timeline"];
         if (validTabs.includes(hash)) {
             if (!state.selectedYear) {
-                // Fallback to portal
-                exitChamber(true);
+                let restoredYear = null;
+                try {
+                    restoredYear = sessionStorage.getItem("selected_chamber_year");
+                } catch (_) { }
+                if (!restoredYear) {
+                    try {
+                        const res = await fetch("/api/recap/years");
+                        if (res.ok) {
+                            const data = await res.json();
+                            const yrs = Array.from(new Set((data.years || []).map(String)));
+                            state.years = yrs;
+                            restoredYear = yrs[0] || null;
+                        }
+                    } catch (_) { }
+                }
+                if (restoredYear) {
+                    state.selectedYear = String(restoredYear);
+                    try { sessionStorage.setItem("selected_chamber_year", state.selectedYear); } catch (_) { }
+                    const header = document.querySelector("#app-nav-header");
+                    const titleEl = document.querySelector("#active-chamber-title");
+                    if (titleEl) titleEl.textContent = `${state.selectedYear} JOURNAL`;
+                    if (header) header.style.display = "flex";
+                    const portalTab = document.querySelector("#tab-portal");
+                    if (portalTab) portalTab.classList.remove("active");
+                    switchTab(hash, false);
+                } else {
+                    exitChamber(true);
+                }
             } else {
                 switchTab(hash, false);
             }
@@ -446,6 +569,14 @@ function triggerTabLoad(tabId) {
     switch (tabId) {
         case "portal":
             state.pageExplainSeq++;
+            if (state.pageExplainTimer) {
+                clearTimeout(state.pageExplainTimer);
+                state.pageExplainTimer = null;
+            }
+            if (state.pageExplainController) {
+                state.pageExplainController.abort();
+                state.pageExplainController = null;
+            }
             loadAvailableYears();
             loadGuardianHostNote();
             break;
@@ -457,7 +588,6 @@ function triggerTabLoad(tabId) {
             break;
         case "growth":
             loadGrowthNotebook();
-            explainPageWithGuardian("growth");
             break;
         case "arena":
             loadArenaData();
@@ -470,12 +600,14 @@ function triggerTabLoad(tabId) {
 
 // Memory Chamber Access Flow
 function enterChamber(year) {
-    state.selectedYear = year;
+    state.selectedYear = String(year);
+    try { sessionStorage.setItem("selected_chamber_year", state.selectedYear); } catch (_) { }
+    state.scrapbook.currentFilter = "all";
     startChamberAudioIfNeeded(1400);
 
     // Display navigation header
     const header = document.querySelector("#app-nav-header");
-    document.querySelector("#active-chamber-title").textContent = `🔒 ${year} Memory Chamber`;
+    document.querySelector("#active-chamber-title").textContent = `${year} JOURNAL`;
     header.style.display = "flex";
 
     // Hide portal tab
@@ -487,7 +619,12 @@ function enterChamber(year) {
 
 function exitChamber(updateHash = true) {
     stopScrapbookSummary();
+    if (typeof closeDriveLightbox === "function") {
+        closeDriveLightbox();
+    }
+    state.scrapbook.currentFilter = "all";
     state.selectedYear = null;
+    try { sessionStorage.removeItem("selected_chamber_year"); } catch (_) { }
 
     // Hide navigation header
     document.querySelector("#app-nav-header").style.display = "none";
@@ -498,11 +635,16 @@ function exitChamber(updateHash = true) {
     // Show main landing portal tab
     document.querySelector("#tab-portal").classList.add("active");
 
-    if (updateHash) {
+    if (updateHash && window.location.hash !== "#portal") {
         window.location.hash = "portal";
+        return;
     }
 
     triggerTabLoad("portal");
+    if (updateHash && typeof showStatus === "function") {
+        showStatus("Stepped back to the shelf.", false);
+        setTimeout(() => hideStatus(), 1000);
+    }
 }
 
 // ==========================================================================
@@ -813,7 +955,7 @@ function initPortalUsher() {
         if (!hostCard || !toggleBtn) return;
         hostCard.classList.toggle("collapsed", collapsed);
         toggleBtn.textContent = collapsed ? "+" : "–";
-        toggleBtn.setAttribute("aria-label", collapsed ? "Expand Guardian" : "Minimize Guardian");
+        toggleBtn.setAttribute("aria-label", collapsed ? "Expand Ciki" : "Minimize Ciki");
         toggleBtn.title = collapsed ? "Expand" : "Minimize";
     }
 
@@ -927,14 +1069,17 @@ function hideTicketTeaser() {
 
 async function loadAvailableYears() {
     const grid = document.querySelector("#recap-tickets-grid");
-    grid.replaceChildren();
+    if (!grid) return;
+    const seq = ++state.yearsLoadSeq;
 
     try {
         const response = await fetch("/api/recap/years");
         if (!response.ok) throw new Error();
         const data = await response.json();
+        if (seq !== state.yearsLoadSeq) return;
 
-        state.years = data.years || [];
+        grid.replaceChildren();
+        state.years = Array.from(new Set((data.years || []).map(String)));
         if (state.years.length === 0) {
             grid.innerHTML = `<p class="empty-state">Import WhatsApp export text files to unlock year recap tickets!</p>`;
             return;
@@ -963,7 +1108,7 @@ async function loadAvailableYears() {
                         <h3 class="ticket-title">Our Story</h3>
                     </div>
                     <div class="ticket-bottom">
-                        <span class="ticket-venue">CHAMBER OF LOVE</span>
+                        <span class="ticket-venue">OUR ARCHIVE</span>
                         <span class="ticket-action">Open Recap stories <span class="ticket-arrow">&rarr;</span></span>
                     </div>
                 </div>
@@ -1037,13 +1182,13 @@ function buildSlideSummary(index, data) {
             };
         case 5:
             return {
-                slide: "AI Love Letter",
+                slide: "Year in Review Letter",
                 year: data.year,
                 letter_excerpt: String(data.ai_recap || "").slice(0, 600)
             };
         case 6:
             return {
-                slide: "Unlock Chamber Menu",
+                slide: "Open Our Journal",
                 year: data.year
             };
         default:
@@ -1062,7 +1207,7 @@ async function openWrappedStories(year) {
     const loadingLines = [
         `🎟️ Punching your ${year} ticket and dimming the cinema lights...`,
         `✨ Gathering late-night chats, favorite words, and ${year} highlights...`,
-        `💖 Little Guardian is warming up the story projector for you two...`
+        `💖 Warming up the story projector for you two...`
     ];
     let lineIdx = 0;
     showStatus(loadingLines[0]);
@@ -1557,8 +1702,6 @@ function typewriteScrollText(rawMarkdown = "") {
     textDiv.replaceChildren();
 
     const formattedHtml = parseGrowthMarkdown(rawMarkdown);
-    textDiv.innerHTML = "";
-
     const tempDiv = document.createElement("div");
     tempDiv.innerHTML = formattedHtml;
     const fullText = tempDiv.innerHTML;
@@ -1567,6 +1710,8 @@ function typewriteScrollText(rawMarkdown = "") {
     let charIndex = 0;
     const charsPerTick = 3;
     const tickMs = 15;
+    const openTags = [];
+    const voidTags = new Set(["br", "hr", "img", "input", "meta", "link"]);
 
     clearInterval(state.recap.typeInterval);
     state.recap.typeCompleted = false;
@@ -1589,17 +1734,31 @@ function typewriteScrollText(rawMarkdown = "") {
             while (charIndex < fullText.length && advanced < charsPerTick) {
                 if (fullText[charIndex] === '<') {
                     const closeIndex = fullText.indexOf('>', charIndex);
-                    charIndex = closeIndex !== -1 ? closeIndex + 1 : charIndex + 1;
+                    if (closeIndex === -1) {
+                        charIndex = fullText.length;
+                        break;
+                    }
+                    const tagStr = fullText.slice(charIndex + 1, closeIndex).trim();
+                    if (tagStr.startsWith('/')) {
+                        openTags.pop();
+                    } else if (!tagStr.endsWith('/')) {
+                        const tagName = tagStr.split(/\s+/)[0].toLowerCase();
+                        if (tagName && !voidTags.has(tagName)) {
+                            openTags.push(tagName);
+                        }
+                    }
+                    charIndex = closeIndex + 1;
                 } else if (fullText[charIndex] === '&') {
                     const semiIndex = fullText.indexOf(';', charIndex);
-                    charIndex = (semiIndex !== -1 && semiIndex - charIndex < 10) ? semiIndex + 1 : charIndex + 1;
+                    charIndex = (semiIndex !== -1 && semiIndex - charIndex < 12) ? semiIndex + 1 : charIndex + 1;
                     advanced++;
                 } else {
                     charIndex++;
                     advanced++;
                 }
             }
-            textDiv.innerHTML = fullText.substring(0, charIndex);
+            const closingSuffix = openTags.slice().reverse().map(t => `</${t}>`).join("");
+            textDiv.innerHTML = fullText.substring(0, charIndex) + closingSuffix;
             if (parchment) {
                 if (state.recap.autoScroll) {
                     state.recap.programmaticScroll = true;
@@ -1625,9 +1784,7 @@ async function loadChamberStats() {
 
     showStatus(`Loading statistical dashboard for ${year}...`);
     try {
-        const response = await fetch(`/api/recap?year=${year}`);
-        if (!response.ok) throw new Error("Could not retrieve stats.");
-        const data = await response.json();
+        const data = await fetchJsonCached(`/api/recap?year=${encodeURIComponent(year)}`);
 
         renderChamberDashboard(data);
         hideStatus();
@@ -1740,252 +1897,126 @@ function renderChamberDashboard(data) {
     // 5. AI text summary
     document.querySelector("#recap-ai-text").innerHTML = parseGrowthMarkdown(data.ai_recap);
 
-    explainPageWithGuardian("dashboard", {
-        total_messages: data.total_messages,
-        top_sender: best ? best.sender : null,
-        busiest_month: maxMonthVal > 0 ? busiestMonthName : null
-    });
+    if (state.currentTab === "dashboard") {
+        explainPageWithGuardian("dashboard", {
+            total_messages: data.total_messages,
+            top_sender: best ? best.sender : null,
+            busiest_month: maxMonthVal > 0 ? busiestMonthName : null
+        });
+    }
 }
 
 // ==========================================================================
-// 5. MODULE: SCRAPBOOK (Polaroid Corkboard & bulk upload file conversion)
+// 5. MODULE: SCRAPBOOK (Google Drive 2-level Folder Browser + Lightbox)
 // ==========================================================================
 
 function initScrapbook() {
-    const dropZone = document.querySelector("#scrapbook-drop-zone");
-    const fileInput = document.querySelector("#scrapbook-file-input");
-
-    dropZone.addEventListener("click", () => fileInput.click());
-    fileInput.addEventListener("change", (e) => handleFilesSelected(e.target.files));
-
-    dropZone.addEventListener("dragover", (e) => {
-        e.preventDefault();
-        dropZone.classList.add("dragover");
-    });
-    dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
-    dropZone.addEventListener("drop", (e) => {
-        e.preventDefault();
-        dropZone.classList.remove("dragover");
-        handleFilesSelected(e.dataTransfer.files);
-    });
-
-    document.querySelector("#btn-apply-group").onclick = applyGroupDefaults;
-    document.querySelector("#btn-import-all").onclick = importAllMemories;
-    document.querySelector("#btn-clear-queue").onclick = clearQueue;
-}
-
-async function handleFilesSelected(files) {
-    for (let file of Array.from(files)) {
-        const isHeic = file.name.toLowerCase().endsWith(".heic") || file.type === "image/heic";
-        const isVideo = file.type.startsWith("video/") || file.name.toLowerCase().endsWith(".mov") || file.name.toLowerCase().endsWith(".mp4");
-
-        if (!file.type.startsWith("image/") && !isVideo && !isHeic) {
-            showStatus(`Skipped "${file.name}" because it is not a supported image or video file.`, true);
-            continue;
-        }
-
-        let uploadFile = file;
-
-        if (isHeic) {
-            showStatus(`Converting HEIC file "${file.name}" to JPEG...`);
-            try {
-                if (typeof heic2any !== 'undefined') {
-                    const jpegBlob = await heic2any({
-                        blob: file,
-                        toType: "image/jpeg",
-                        quality: 0.8
-                    });
-                    const singleBlob = Array.isArray(jpegBlob) ? jpegBlob[0] : jpegBlob;
-                    const newFilename = file.name.replace(/\.heic$/i, ".jpg");
-                    uploadFile = new File([singleBlob], newFilename, { type: "image/jpeg" });
-                    showStatus(`Converted HEIC "${file.name}" successfully.`);
-                }
-            } catch (err) {
-                console.error("HEIC conversion error:", err);
-                showStatus(`Failed to convert HEIC "${file.name}". Uploading as-is.`, true);
-            }
-        }
-
-        const id = Math.random().toString(36).substring(2, 9);
-        const parsedMeta = extractMetadata(uploadFile);
-        const previewUrl = URL.createObjectURL(uploadFile);
-
-        const queueItem = {
-            id,
-            file: uploadFile,
-            title: parsedMeta.title,
-            date: parsedMeta.date,
-            description: "",
-            previewUrl,
-            isVideo
-        };
-
-        state.scrapbook.queue.push(queueItem);
+    const refreshBtn = document.querySelector("#btn-drive-refresh");
+    if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => loadMemories(true));
     }
-    renderPendingQueue();
+    initDriveLightbox();
 }
 
-function extractMetadata(file) {
-    const filenameNoExt = file.name.substring(0, file.name.lastIndexOf('.')) || file.name;
-    let title = filenameNoExt;
-    let dateStr = "";
+function initDriveLightbox() {
+    if (state.scrapbook.lightboxBound) return;
+    const modal = document.querySelector("#drive-lightbox");
+    if (!modal) return;
+    state.scrapbook.lightboxBound = true;
 
-    const isoPattern = /(\d{4})[-_](\d{2})[-_](\d{2})/;
-    const dmyPattern = /(\d{2})[-_](\d{2})[-_](\d{4})/;
-    const basicPattern = /\b(\d{4})(\d{2})(\d{2})\b/;
+    const closeBtn = document.querySelector("#drive-lightbox-close");
+    const backdrop = document.querySelector("#drive-lightbox-backdrop");
+    const prevBtn = document.querySelector("#drive-lightbox-prev");
+    const nextBtn = document.querySelector("#drive-lightbox-next");
 
-    let match = filenameNoExt.match(isoPattern);
-    if (match) {
-        dateStr = `${match[1]}-${match[2]}-${match[3]}`;
-        title = filenameNoExt.replace(isoPattern, "");
-    } else {
-        match = filenameNoExt.match(dmyPattern);
-        if (match) {
-            dateStr = `${match[3]}-${match[2]}-${match[1]}`;
-            title = filenameNoExt.replace(dmyPattern, "");
+    if (closeBtn) closeBtn.addEventListener("click", closeDriveLightbox);
+    if (backdrop) backdrop.addEventListener("click", closeDriveLightbox);
+    if (prevBtn) prevBtn.addEventListener("click", () => stepDriveLightbox(-1));
+    if (nextBtn) nextBtn.addEventListener("click", () => stepDriveLightbox(1));
+
+    document.addEventListener("keydown", (e) => {
+        if (modal.hidden) return;
+        if (e.key === "Escape") {
+            closeDriveLightbox();
+        } else if (e.key === "ArrowLeft") {
+            stepDriveLightbox(-1);
+        } else if (e.key === "ArrowRight") {
+            stepDriveLightbox(1);
+        }
+    });
+}
+
+function openDriveLightbox(items, startIndex = 0) {
+    const modal = document.querySelector("#drive-lightbox");
+    if (!modal || !Array.isArray(items) || items.length === 0) return;
+
+    state.scrapbook.lightboxItems = items;
+    state.scrapbook.lightboxIndex = Math.max(0, Math.min(startIndex, items.length - 1));
+    modal.hidden = false;
+    document.body.style.overflow = "hidden";
+    renderDriveLightbox();
+}
+
+function stepDriveLightbox(delta) {
+    const items = state.scrapbook.lightboxItems;
+    if (!items || items.length <= 1) return;
+    state.scrapbook.lightboxIndex = (state.scrapbook.lightboxIndex + delta + items.length) % items.length;
+    renderDriveLightbox();
+}
+
+function closeDriveLightbox() {
+    const modal = document.querySelector("#drive-lightbox");
+    const mediaWrap = document.querySelector("#drive-lightbox-media");
+    if (modal) modal.hidden = true;
+    if (mediaWrap) mediaWrap.replaceChildren();
+    document.body.style.overflow = "";
+    state.scrapbook.lightboxItems = [];
+}
+
+function renderDriveLightbox() {
+    const items = state.scrapbook.lightboxItems;
+    const idx = state.scrapbook.lightboxIndex;
+    const item = items[idx];
+    if (!item) return;
+
+    const mediaWrap = document.querySelector("#drive-lightbox-media");
+    const titleEl = document.querySelector("#drive-lightbox-title");
+    const dateEl = document.querySelector("#drive-lightbox-date");
+    const counterEl = document.querySelector("#drive-lightbox-counter");
+    const prevBtn = document.querySelector("#drive-lightbox-prev");
+    const nextBtn = document.querySelector("#drive-lightbox-next");
+
+    if (mediaWrap) {
+        mediaWrap.replaceChildren();
+        const url = `/api/drive-media/${encodeURIComponent(item.id)}`;
+        if (item.is_video) {
+            const video = document.createElement("video");
+            video.src = url;
+            video.controls = true;
+            video.autoplay = true;
+            video.playsInline = true;
+            video.preload = "metadata";
+            video.addEventListener("error", () => {
+                mediaWrap.innerHTML = `<div class="empty-heart" style="padding: 48px 64px; font-size: 1.1rem; opacity: 0.78;">Video unavailable</div>`;
+            }, { once: true });
+            mediaWrap.appendChild(video);
         } else {
-            match = filenameNoExt.match(basicPattern);
-            if (match) {
-                dateStr = `${match[1]}-${match[2]}-${match[3]}`;
-                title = filenameNoExt.replace(basicPattern, "");
-            }
+            const img = document.createElement("img");
+            img.src = url;
+            img.alt = item.momentTitle || item.name || "Memory photo";
+            img.decoding = "async";
+            img.addEventListener("error", () => {
+                mediaWrap.innerHTML = `<div class="empty-heart" style="padding: 48px 64px; font-size: 1.1rem; opacity: 0.78;">Image unavailable</div>`;
+            }, { once: true });
+            mediaWrap.appendChild(img);
         }
     }
 
-    title = title.replace(/[-_]/g, " ").replace(/\s+/g, " ").trim();
-    title = title ? capitalizeWords(title) : "Cozy Date Memory";
-
-    if (!dateStr) {
-        const d = new Date(file.lastModified);
-        dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    }
-
-    // Force default to the selected chamber year if in a chamber
-    if (state.selectedYear && !dateStr.startsWith(state.selectedYear)) {
-        const d = new Date();
-        const mm = String(d.getMonth() + 1).padStart(2, "0");
-        const dd = String(d.getDate()).padStart(2, "0");
-        dateStr = `${state.selectedYear}-${mm}-${dd}`;
-    }
-
-    return { title, date: dateStr };
-}
-
-function capitalizeWords(str) {
-    return str.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
-}
-
-function renderPendingQueue() {
-    const container = document.querySelector("#pending-imports-container");
-    const countSpan = document.querySelector("#pending-count");
-    const list = document.querySelector("#pending-list");
-    list.replaceChildren();
-
-    if (state.scrapbook.queue.length === 0) {
-        container.hidden = true;
-        return;
-    }
-
-    container.hidden = false;
-    countSpan.textContent = state.scrapbook.queue.length;
-
-    state.scrapbook.queue.forEach((item) => {
-        const card = document.createElement("div");
-        card.className = "pending-card";
-        card.dataset.id = item.id;
-
-        const mediaTag = item.isVideo
-            ? `<video src="${escapeHtml(item.previewUrl)}" class="pending-thumb" muted autoplay loop playsinline></video>`
-            : `<img src="${escapeHtml(item.previewUrl)}" class="pending-thumb" alt="Preview">`;
-
-        card.innerHTML = `
-            ${mediaTag}
-            <div class="pending-card-inputs">
-                <input type="text" class="input-title" value="${escapeHtml(item.title)}" placeholder="Title" required>
-                <input type="date" class="input-date" value="${escapeHtml(item.date)}" required>
-                <textarea class="input-desc" placeholder="What is this memory about? (optional)">${escapeHtml(item.description)}</textarea>
-            </div>
-            <button class="polaroid-delete-btn" style="opacity:1;" onclick="removeFromQueue('${escapeHtml(item.id)}')">&times;</button>
-        `;
-
-        card.querySelector(".input-title").oninput = (e) => { item.title = e.target.value; };
-        card.querySelector(".input-date").onchange = (e) => { item.date = e.target.value; };
-        card.querySelector(".input-desc").oninput = (e) => { item.description = e.target.value; };
-
-        list.appendChild(card);
-    });
-}
-
-function removeFromQueue(id) {
-    const idx = state.scrapbook.queue.findIndex(item => item.id === id);
-    if (idx !== -1) {
-        URL.revokeObjectURL(state.scrapbook.queue[idx].previewUrl);
-        state.scrapbook.queue.splice(idx, 1);
-    }
-    renderPendingQueue();
-}
-
-function applyGroupDefaults() {
-    const titleVal = document.querySelector("#group-title").value.trim();
-    const dateVal = document.querySelector("#group-date").value;
-    const descVal = document.querySelector("#group-desc").value.trim();
-
-    state.scrapbook.queue.forEach(item => {
-        if (titleVal) item.title = titleVal;
-        if (dateVal) item.date = dateVal;
-        if (descVal) item.description = descVal;
-    });
-
-    renderPendingQueue();
-    showStatus(`Applied values to all ${state.scrapbook.queue.length} pending files!`);
-}
-
-function clearQueue() {
-    state.scrapbook.queue.forEach(item => URL.revokeObjectURL(item.previewUrl));
-    state.scrapbook.queue = [];
-    renderPendingQueue();
-    hideStatus();
-}
-
-async function importAllMemories() {
-    if (state.scrapbook.queue.length === 0) return;
-
-    const progressWrapper = document.querySelector("#upload-progress-wrapper");
-    const progressBar = document.querySelector("#upload-progress-bar");
-    const progressText = document.querySelector("#upload-progress-text");
-
-    progressWrapper.hidden = false;
-    progressBar.style.width = "0%";
-
-    const items = [...state.scrapbook.queue];
-    let succeeded = 0;
-
-    for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        progressText.textContent = `Uploading memory ${i + 1}/${items.length}: "${item.title}"...`;
-
-        const form = new FormData();
-        form.append("title", item.title);
-        form.append("date", item.date);
-        form.append("description", item.description);
-        form.append("photo", item.file);
-
-        try {
-            const res = await fetch("/api/memories/add", { method: "POST", body: form });
-            if (!res.ok) throw new Error();
-            succeeded++;
-            removeFromQueue(item.id);
-        } catch (err) {
-            console.error("Failed uploading memory slot:", item.title);
-        }
-
-        const percent = Math.round(((i + 1) / items.length) * 100);
-        progressBar.style.width = `${percent}%`;
-    }
-
-    progressWrapper.hidden = true;
-    showStatus(`Imported ${succeeded} memory cards successfully!`);
-    loadMemories();
+    if (titleEl) titleEl.textContent = item.momentTitle || item.name || "";
+    if (dateEl) dateEl.textContent = item.dateLabel || "";
+    if (counterEl) counterEl.textContent = `${idx + 1} / ${items.length}`;
+    if (prevBtn) prevBtn.hidden = items.length <= 1;
+    if (nextBtn) nextBtn.hidden = items.length <= 1;
 }
 
 function stopScrapbookSummary() {
@@ -1996,180 +2027,348 @@ function stopScrapbookSummary() {
     }
 }
 
-function formatMemoryDate(dateStr, options = { month: "short", day: "numeric", year: "numeric" }) {
-    if (!dateStr) return "Undated";
-    const d = new Date(dateStr);
-    return isNaN(d.getTime()) ? dateStr : d.toLocaleDateString("en-US", options);
+function updateDriveSyncBadge(manifest) {
+    const badge = document.querySelector("#drive-sync-badge");
+    const text = document.querySelector("#drive-sync-text");
+    if (!badge || !text) return;
+
+    if (!manifest || !manifest.configured) {
+        badge.classList.add("warn");
+        text.textContent = "Drive not connected yet";
+        return;
+    }
+    if (manifest.error) {
+        badge.classList.add("warn");
+        text.textContent = manifest.total_items
+            ? `Synced from our Drive · ${numberFormat(manifest.total_items)} items (refresh failed)`
+            : "Drive sync unavailable";
+        return;
+    }
+    badge.classList.remove("warn");
+    const countLabel = manifest.total_items
+        ? ` · ${numberFormat(manifest.total_items)} ${manifest.total_items === 1 ? "item" : "items"}`
+        : "";
+    text.textContent = manifest.refreshing
+        ? `Syncing from our Drive...${countLabel}`
+        : `Synced from our Drive${countLabel}`;
 }
 
-function buildScrapbookTimelineSummary(memories) {
-    const yearFiltered = state.selectedYear
-        ? memories.filter(m => m.date && m.date.startsWith(state.selectedYear))
-        : memories;
+function formatDriveCount(count, videoCount = 0) {
+    if (videoCount > 0 && count > videoCount) {
+        const photos = count - videoCount;
+        return `${photos} ${photos === 1 ? "photo" : "photos"}, ${videoCount} ${videoCount === 1 ? "video" : "videos"}`;
+    }
+    if (videoCount > 0 && count === videoCount) {
+        return `${videoCount} ${videoCount === 1 ? "video" : "videos"}`;
+    }
+    return `${count} ${count === 1 ? "photo" : "photos"}`;
+}
 
-    const sorted = [...yearFiltered].sort((a, b) => (a.date || "").localeCompare(b.date || ""));
-    const isVideoFile = (fn) => Boolean(fn && /\.(mov|mp4)$/i.test(fn));
-    const toMediaInfo = (item) => ({
-        title: item?.title || "Sweet Memory",
-        dateLabel: formatMemoryDate(item?.date),
-        description: (item?.description || "").trim(),
-        mediaUrl: item?.photo_filename ? `/api/media/${encodeURIComponent(item.photo_filename)}` : null,
-        isVideo: isVideoFile(item?.photo_filename)
-    });
+function renderDriveChapters(manifest) {
+    const pillsEl = document.querySelector("#drive-chapters-pills");
+    const momentsEl = document.querySelector("#drive-moments-container");
+    const emptyEl = document.querySelector("#empty-memories-state");
+    const emptyTitle = document.querySelector("#empty-memories-title");
+    const emptyDesc = document.querySelector("#empty-memories-desc");
+    if (!pillsEl || !momentsEl || !emptyEl) return;
 
-    const photoCount = sorted.filter(m => m.photo_filename && !isVideoFile(m.photo_filename)).length;
-    const videoCount = sorted.filter(m => isVideoFile(m.photo_filename)).length;
+    pillsEl.replaceChildren();
+    momentsEl.replaceChildren();
 
-    const distinctDates = new Set(sorted.map(m => m.date || "Undated"));
-    const distinctMonths = new Set(
-        sorted
-            .map(m => (m.date || "").slice(0, 7))
-            .filter(ym => /^\d{4}-\d{2}$/.test(ym))
-    );
-    const groupByMonth = distinctMonths.size > 1;
-
-    const grouped = new Map();
-    sorted.forEach(m => {
-        const rawDate = m.date || "Undated";
-        const key = groupByMonth && /^\d{4}-\d{2}/.test(rawDate) ? rawDate.slice(0, 7) : rawDate;
-        if (!grouped.has(key)) grouped.set(key, []);
-        grouped.get(key).push(m);
-    });
-
-    const allMilestones = Array.from(grouped.entries()).map(([key, items]) => {
-        const label = groupByMonth && /^\d{4}-\d{2}$/.test(key)
-            ? formatMemoryDate(`${key}-01`, { month: "long", year: "numeric" })
-            : formatMemoryDate(key);
-
-        const featuredItem =
-            items.find(i => (i.description || "").trim().length > 0 && i.photo_filename) ||
-            items.find(i => (i.description || "").trim().length > 0) ||
-            items.find(i => i.photo_filename && !isVideoFile(i.photo_filename)) ||
-            items[0];
-
-        const thumbItem = items.find(i => i.photo_filename && !isVideoFile(i.photo_filename)) || featuredItem;
-
-        return {
-            key,
-            label,
-            title: featuredItem?.title || "Sweet Memory",
-            description: (featuredItem?.description || "").trim(),
-            count: items.length,
-            thumbUrl: thumbItem?.photo_filename ? `/api/media/${encodeURIComponent(thumbItem.photo_filename)}` : null,
-            isVideo: isVideoFile(thumbItem?.photo_filename),
-            featured: toMediaInfo(featuredItem)
-        };
-    });
-
-    // Cap milestones at 6 while preserving chronological span (earliest -> latest)
-    let milestones = allMilestones;
-    if (allMilestones.length > 6) {
-        const picked = [];
-        for (let i = 0; i < 6; i++) {
-            const idx = Math.round((i * (allMilestones.length - 1)) / 5);
-            picked.push(allMilestones[idx]);
+    if (!manifest || !manifest.configured) {
+        momentsEl.hidden = true;
+        emptyEl.hidden = false;
+        if (emptyTitle) emptyTitle.textContent = "Connect Google Drive to view our scrapbook";
+        if (emptyDesc) {
+            emptyDesc.textContent = "Set GOOGLE_DRIVE_FOLDER_ID and GOOGLE_SERVICE_ACCOUNT_JSON in .env, then refresh this page.";
         }
-        milestones = picked;
+        return;
     }
 
-    const overallFeaturedRaw =
-        sorted.find(m => (m.description || "").trim().length > 0 && m.photo_filename) ||
-        sorted.find(m => (m.description || "").trim().length > 0) ||
-        sorted[sorted.length - 1] ||
-        sorted[0];
+    const allChapters = Array.isArray(manifest.chapters) ? manifest.chapters : [];
+    // Show chapters matching the active year plus non-month special chapters (like Graduation)
+    let chapters = allChapters;
+    if (state.selectedYear) {
+        const yrInt = parseInt(state.selectedYear, 10);
+        const filtered = allChapters.filter(ch => !ch.is_month || ch.year === null || ch.year === yrInt);
+        if (filtered.length > 0) chapters = filtered;
+    }
+
+    if (chapters.length === 0) {
+        momentsEl.hidden = true;
+        emptyEl.hidden = false;
+        if (emptyTitle) emptyTitle.textContent = manifest.error ? "Could not load Drive folders" : "No folders found yet";
+        if (emptyDesc) {
+            emptyDesc.textContent = manifest.error
+                ? manifest.error
+                : "Add month or chapter folders inside your shared Google Drive Photos folder and click Refresh.";
+        }
+        return;
+    }
+
+    emptyEl.hidden = true;
+    momentsEl.hidden = false;
+
+    const validIds = new Set(chapters.map(c => c.id));
+    if (!state.scrapbook.activeChapterId || !validIds.has(state.scrapbook.activeChapterId)) {
+        state.scrapbook.activeChapterId = chapters[0].id;
+    }
+
+    chapters.forEach(ch => {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "drive-chapter-pill"
+            + (ch.is_month ? "" : " special")
+            + (ch.id === state.scrapbook.activeChapterId ? " active" : "");
+        pill.setAttribute("data-chapter-id", ch.id);
+        pill.innerHTML = `<span>${escapeHtml(ch.label)}</span>`
+            + (ch.count ? `<span class="drive-chapter-pill-count">${numberFormat(ch.count)}</span>` : "");
+        pill.addEventListener("click", () => {
+            state.scrapbook.activeChapterId = ch.id;
+            pillsEl.querySelectorAll(".drive-chapter-pill").forEach(btn => {
+                btn.classList.toggle("active", btn.getAttribute("data-chapter-id") === ch.id);
+            });
+            renderDriveMoments(ch);
+            if (state.currentTab === "scrapbook") {
+                explainPageWithGuardian("scrapbook", {
+                    memory_count: ch.count || 0
+                });
+            }
+        });
+        pillsEl.appendChild(pill);
+    });
+
+    const activeChapter = chapters.find(c => c.id === state.scrapbook.activeChapterId) || chapters[0];
+    renderDriveMoments(activeChapter);
+}
+
+function renderDriveMoments(chapter) {
+    const container = document.querySelector("#drive-moments-container");
+    const emptyEl = document.querySelector("#empty-memories-state");
+    const emptyTitle = document.querySelector("#empty-memories-title");
+    const emptyDesc = document.querySelector("#empty-memories-desc");
+    if (!container) return;
+
+    container.replaceChildren();
+    const moments = (chapter && Array.isArray(chapter.moments)) ? chapter.moments : [];
+    if (moments.length === 0) {
+        container.hidden = true;
+        if (emptyEl) {
+            emptyEl.hidden = false;
+            if (emptyTitle) emptyTitle.textContent = `No moments inside ${chapter?.label || "this chapter"} yet`;
+            if (emptyDesc) emptyDesc.textContent = "Add a folder inside this chapter in Google Drive and click Refresh.";
+        }
+        return;
+    }
+
+    if (emptyEl) emptyEl.hidden = true;
+    container.hidden = false;
+
+    const chapterLightboxItems = [];
+    moments.forEach(mo => {
+        (mo.items || []).forEach(it => {
+            chapterLightboxItems.push({
+                ...it,
+                momentTitle: mo.title,
+                dateLabel: mo.date_label || ""
+            });
+        });
+    });
+
+    let runningIndex = 0;
+    moments.forEach(mo => {
+        const items = Array.isArray(mo.items) ? mo.items : [];
+        const videoCount = items.filter(i => i.is_video).length;
+
+        const section = document.createElement("section");
+        section.className = "drive-moment-section";
+        section.setAttribute("data-moment-id", mo.id);
+
+        const header = document.createElement("header");
+        header.className = "drive-moment-header";
+        header.innerHTML = `
+            <div class="drive-moment-title-group">
+                <h2 class="drive-moment-title">${escapeHtml(mo.title)}</h2>
+                ${mo.date_label ? `<span class="drive-moment-date">${escapeHtml(mo.date_label)}</span>` : ""}
+            </div>
+            <span class="drive-moment-count">${escapeHtml(formatDriveCount(items.length, videoCount))}</span>
+        `;
+        section.appendChild(header);
+
+        const grid = document.createElement("div");
+        grid.className = "drive-polaroid-grid";
+
+        items.forEach((item, idx) => {
+            const lightboxIdx = runningIndex++;
+            const card = document.createElement("button");
+            card.type = "button";
+            card.className = "drive-polaroid-card";
+            const rot = (idx % 2 === 0 ? 1 : -1) * (0.6 + (idx % 3) * 0.65);
+            card.style.setProperty("--rotation", `${rot.toFixed(2)}deg`);
+            card.setAttribute("aria-label", `View ${mo.title} (${idx + 1})`);
+
+            const frame = document.createElement("div");
+            frame.className = "polaroid-frame";
+
+            if (item.is_video) {
+                frame.innerHTML = `
+                    <div class="drive-video-placeholder">
+                        <span class="drive-video-play-icon" aria-hidden="true">&#9654;</span>
+                        <span class="drive-video-label">Video</span>
+                    </div>
+                `;
+            } else {
+                const img = document.createElement("img");
+                img.src = `/api/drive-media/${encodeURIComponent(item.id)}?size=thumb`;
+                img.alt = mo.title || item.name || "Scrapbook photo";
+                img.loading = "lazy";
+                img.decoding = "async";
+                img.addEventListener("error", () => {
+                    if (!frame.dataset.fallbackApplied) {
+                        frame.dataset.fallbackApplied = "1";
+                        frame.innerHTML = `<div class="empty-heart" style="padding: 40px 0; font-size: 1rem; opacity: 0.72;" title="Media file unavailable">Media unavailable</div>`;
+                    }
+                }, { once: true });
+                frame.appendChild(img);
+            }
+
+            const label = document.createElement("div");
+            label.className = "polaroid-label";
+            label.innerHTML = `<div class="polaroid-title">${escapeHtml(mo.title)}</div>`;
+
+            card.append(frame, label);
+            card.addEventListener("click", () => openDriveLightbox(chapterLightboxItems, lightboxIdx));
+            grid.appendChild(card);
+        });
+
+        section.appendChild(grid);
+        container.appendChild(section);
+    });
+}
+
+function buildDriveSummaryData(manifest) {
+    const allChapters = (manifest && Array.isArray(manifest.chapters)) ? manifest.chapters : [];
+    let chapters = allChapters;
+    if (state.selectedYear) {
+        const yrInt = parseInt(state.selectedYear, 10);
+        const filtered = allChapters.filter(ch => !ch.is_month || ch.year === null || ch.year === yrInt);
+        if (filtered.length > 0) chapters = filtered;
+    }
+
+    const momentsList = [];
+    let totalPhotos = 0;
+    let totalVideos = 0;
+
+    chapters.forEach(ch => {
+        (ch.moments || []).forEach(mo => {
+            const items = Array.isArray(mo.items) ? mo.items : [];
+            const photoItem = items.find(i => !i.is_video) || null;
+            const videos = items.filter(i => i.is_video).length;
+            const photos = items.length - videos;
+            totalPhotos += photos;
+            totalVideos += videos;
+
+            momentsList.push({
+                chapterId: ch.id,
+                chapterLabel: ch.label,
+                momentId: mo.id,
+                title: mo.title || "Moment",
+                dateIso: mo.date_iso || "",
+                dateLabel: mo.date_label || ch.label || "",
+                count: items.length,
+                photos,
+                videos,
+                thumbId: photoItem ? photoItem.id : null,
+                isVideoOnly: !photoItem && videos > 0
+            });
+        });
+    });
+
+    const dated = momentsList
+        .filter(m => m.dateIso)
+        .sort((a, b) => a.dateIso.localeCompare(b.dateIso));
 
     return {
-        total: sorted.length,
-        photoCount,
-        videoCount,
-        dateCount: distinctDates.size,
-        monthCount: distinctMonths.size,
-        firstDate: sorted[0] ? formatMemoryDate(sorted[0].date) : "-",
-        lastDate: sorted.length ? formatMemoryDate(sorted[sorted.length - 1].date) : "-",
-        featuredMemory: sorted.length ? toMediaInfo(overallFeaturedRaw) : null,
-        milestones
+        chaptersCount: chapters.length,
+        momentsCount: momentsList.length,
+        totalPhotos,
+        totalVideos,
+        totalItems: totalPhotos + totalVideos,
+        firstDate: dated.length ? dated[0].dateLabel : "",
+        lastDate: dated.length ? dated[dated.length - 1].dateLabel : "",
+        moments: momentsList
     };
 }
 
-function showScrapbookGallery() {
-    stopScrapbookSummary();
-    const summaryEl = document.querySelector("#scrapbook-timeline-summary");
-    const mainPageEl = document.querySelector("#scrapbook-main-page");
-    if (summaryEl) summaryEl.hidden = true;
-    if (mainPageEl) mainPageEl.hidden = false;
-
-    renderDateFilterPills();
-    renderMemoriesGrid();
-    ensureReplayTimelineButton();
-}
-
-function ensureReplayTimelineButton() {
-    const filterWrapper = document.querySelector(".gallery-filter-wrapper");
-    if (!filterWrapper || document.querySelector("#btn-replay-timeline")) return;
-
-    const btn = document.createElement("button");
-    btn.id = "btn-replay-timeline";
-    btn.type = "button";
-    btn.className = "btn-secondary";
-    btn.style.cssText = "padding: 6px 14px; font-size: 0.8rem; white-space: nowrap;";
-    btn.textContent = "🎞️ Replay Summary";
-    btn.onclick = () => startScrapbookTimelineSummary(state.scrapbook.memories, true);
-    filterWrapper.appendChild(btn);
-}
-
-function startScrapbookTimelineSummary(memories, forceReplay = false) {
-    stopScrapbookSummary();
-    const summary = buildScrapbookTimelineSummary(memories);
-
-    // If no memories exist yet for this year, jump straight to empty gallery state
-    if (summary.total === 0) {
-        showScrapbookGallery();
-        return;
+function jumpToDriveMoment(chapterId, momentId) {
+    const manifest = state.scrapbook.driveManifest;
+    if (!manifest || !chapterId) return;
+    state.scrapbook.activeChapterId = chapterId;
+    const pillsEl = document.querySelector("#drive-chapters-pills");
+    if (pillsEl) {
+        pillsEl.querySelectorAll(".drive-chapter-pill").forEach(btn => {
+            btn.classList.toggle("active", btn.getAttribute("data-chapter-id") === chapterId);
+        });
     }
-
-    const scrapbookTab = document.querySelector("#tab-scrapbook");
-    const mainPageEl = document.querySelector("#scrapbook-main-page");
-    const gallerySection = document.querySelector(".scrapbook-gallery-section");
-    const grid = document.querySelector("#memories-grid");
-    const emptyState = document.querySelector("#empty-memories-state");
-    if (!scrapbookTab && !gallerySection) {
-        showScrapbookGallery();
-        return;
-    }
-
-    if (mainPageEl) mainPageEl.hidden = true;
-    if (grid) grid.hidden = true;
-    if (emptyState) emptyState.hidden = true;
-
-    let box = document.querySelector("#scrapbook-timeline-summary");
-    if (!box) {
-        box = document.createElement("div");
-        box.id = "scrapbook-timeline-summary";
-        box.className = "panel scrapbook-summary-card";
-        if (scrapbookTab) {
-            scrapbookTab.prepend(box);
-        } else {
-            gallerySection.appendChild(box);
+    const allChapters = Array.isArray(manifest.chapters) ? manifest.chapters : [];
+    const targetChapter = allChapters.find(c => c.id === chapterId);
+    if (targetChapter) {
+        renderDriveMoments(targetChapter);
+        if (momentId) {
+            requestAnimationFrame(() => {
+                const sec = document.querySelector(`.drive-moment-section[data-moment-id="${CSS.escape(momentId)}"]`);
+                if (sec) {
+                    sec.scrollIntoView({ behavior: "smooth", block: "start" });
+                    sec.classList.add("moment-highlight-pulse");
+                    setTimeout(() => sec.classList.remove("moment-highlight-pulse"), 1400);
+                }
+            });
         }
+    }
+}
+
+function startScrapbookTimelineSummary(manifest) {
+    stopScrapbookSummary();
+    const box = document.querySelector("#scrapbook-timeline-summary");
+    if (!box) return;
+
+    const summary = buildDriveSummaryData(manifest);
+    if (!manifest || !manifest.configured || summary.momentsCount === 0) {
+        box.hidden = true;
+        box.replaceChildren();
+        return;
     }
 
     const prefersReducedMotion = Boolean(
         window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
     );
-    const yearLabel = state.selectedYear || "All Years";
-    const milestonesHtml = summary.milestones.map((m, idx) => {
-        const thumbHtml = m.thumbUrl
-            ? (m.isVideo
-                ? `<video src="${escapeHtml(m.thumbUrl)}" muted preload="metadata"></video>`
-                : `<img src="${escapeHtml(m.thumbUrl)}" alt="${escapeHtml(m.title)}">`)
-            : `<span>💖</span>`;
+    const yearLabel = state.selectedYear || "All Chapters";
+    const spanText = summary.firstDate && summary.lastDate
+        ? (summary.firstDate === summary.lastDate
+            ? summary.firstDate
+            : `${summary.firstDate} \u2192 ${summary.lastDate}`)
+        : `${summary.chaptersCount} ${summary.chaptersCount === 1 ? "chapter" : "chapters"}`;
+
+    const countParts = [];
+    if (summary.totalPhotos > 0) {
+        countParts.push(`${numberFormat(summary.totalPhotos)} ${summary.totalPhotos === 1 ? "photo" : "photos"}`);
+    }
+    if (summary.totalVideos > 0) {
+        countParts.push(`${numberFormat(summary.totalVideos)} ${summary.totalVideos === 1 ? "video" : "videos"}`);
+    }
+    const mediaLabel = countParts.length ? countParts.join(" · ") : "0 items";
+
+    const stripHtml = summary.moments.map((m, idx) => {
+        const thumbHtml = m.thumbId
+            ? `<img src="/api/drive-media/${encodeURIComponent(m.thumbId)}?size=thumb" alt="${escapeHtml(m.title)}" loading="lazy" decoding="async">`
+            : `<span class="summary-strip-fallback">${m.isVideoOnly ? "&#9654;" : "&#128247;"}</span>`;
         return `
-            <button type="button" class="summary-milestone ${idx === 0 ? "active" : ""}" data-step="${idx}" aria-label="Jump to ${escapeHtml(m.label)}">
-                <div class="summary-milestone-thumb">${thumbHtml}</div>
-                <div class="summary-milestone-info">
-                    <span class="summary-milestone-date">${escapeHtml(m.label)}</span>
+            <button type="button" class="summary-moment-chip ${idx === 0 ? "active" : ""}" data-step="${idx}" aria-label="Preview ${escapeHtml(m.title)}">
+                <div class="summary-moment-thumb">${thumbHtml}</div>
+                <div class="summary-moment-copy">
+                    <span class="summary-moment-date">${escapeHtml(m.dateLabel || m.chapterLabel)}</span>
                     <strong>${escapeHtml(m.title)}</strong>
-                    <small>${m.count} ${m.count === 1 ? "memory" : "memories"}</small>
+                    <small>${escapeHtml(formatDriveCount(m.count, m.videos))}</small>
                 </div>
             </button>
         `;
@@ -2177,70 +2376,101 @@ function startScrapbookTimelineSummary(memories, forceReplay = false) {
 
     box.hidden = false;
     box.innerHTML = `
-        <div class="washi-tape gold-tape"></div>
-        <div class="summary-top-row">
-            <div>
-                <span class="widget-badge">⏳ Memory Timeline Summary • ${escapeHtml(yearLabel)}</span>
-                <h3>${summary.total} Captured Moments Across ${summary.dateCount} ${summary.dateCount === 1 ? "Date" : "Dates"}</h3>
-                <p class="panel-description">${escapeHtml(summary.firstDate)} &rarr; ${escapeHtml(summary.lastDate)} • ${summary.photoCount} photos, ${summary.videoCount} videos</p>
+        <div class="washi-tape gold-tape summary-frame-tape" aria-hidden="true"></div>
+        <div class="summary-frame-head">
+            <div class="summary-frame-heading">
+                <span class="widget-badge">Summary Frame · ${escapeHtml(yearLabel)}</span>
+                <h3>${numberFormat(summary.totalItems)} Captured ${summary.totalItems === 1 ? "Moment" : "Moments"} Across ${summary.momentsCount} ${summary.momentsCount === 1 ? "Outing" : "Outings"}</h3>
+                <p class="panel-description">${escapeHtml(spanText)} · ${escapeHtml(mediaLabel)} · ${summary.chaptersCount} ${summary.chaptersCount === 1 ? "chapter" : "chapters"}</p>
             </div>
             <div class="summary-actions">
                 <div class="summary-step-controls">
-                    <button type="button" id="btn-summary-prev" class="btn-secondary summary-ctrl-btn" aria-label="Previous milestone">&lsaquo; Prev</button>
-                    <button type="button" id="btn-summary-pause" class="btn-secondary summary-ctrl-btn">${prefersReducedMotion ? "▶️ Play" : "⏸️ Pause"}</button>
-                    <button type="button" id="btn-summary-next" class="btn-secondary summary-ctrl-btn" aria-label="Next milestone">Next &rsaquo;</button>
+                    <button type="button" id="btn-summary-prev" class="summary-ctrl-btn" aria-label="Previous moment">&lsaquo; Prev</button>
+                    <button type="button" id="btn-summary-pause" class="summary-ctrl-btn">${prefersReducedMotion ? "Play" : "Pause"}</button>
+                    <button type="button" id="btn-summary-next" class="summary-ctrl-btn" aria-label="Next moment">Next &rsaquo;</button>
                 </div>
-                <button type="button" id="btn-enter-scrapbook" class="btn-primary">Open Scrapbook &rarr;</button>
             </div>
         </div>
         <div class="summary-progress-track">
             <div id="summary-progress-fill" class="summary-progress-fill"></div>
         </div>
         <div id="summary-featured-spotlight" class="summary-featured-spotlight"></div>
-        <div class="summary-milestones-grid">
-            ${milestonesHtml}
+        <div class="summary-moments-strip" id="summary-moments-strip" aria-label="All captured moments">
+            ${stripHtml}
         </div>
     `;
 
-    const steps = Math.max(summary.milestones.length, 1);
-    const stepMs = 2200;
+    // Attach one-shot error fallbacks on strip thumbnails
+    box.querySelectorAll(".summary-moment-thumb img").forEach(img => {
+        img.addEventListener("error", () => {
+            const wrap = img.closest(".summary-moment-thumb");
+            if (wrap && !wrap.dataset.fallbackApplied) {
+                wrap.dataset.fallbackApplied = "1";
+                wrap.innerHTML = `<span class="summary-strip-fallback" title="Thumbnail unavailable">&#128247;</span>`;
+            }
+        }, { once: true });
+    });
+
+    const steps = summary.moments.length;
+    const stepMs = 4500;
     let currentStep = 0;
     let isPaused = prefersReducedMotion;
 
     const renderSpotlight = () => {
         const spotEl = box.querySelector("#summary-featured-spotlight");
         if (!spotEl) return;
-        const activeMilestone = summary.milestones[currentStep];
-        const featured = activeMilestone?.featured || summary.featuredMemory;
-        if (!featured) {
+        const m = summary.moments[currentStep];
+        if (!m) {
             spotEl.hidden = true;
             return;
         }
-        const mediaHtml = featured.mediaUrl
-            ? (featured.isVideo
-                ? `<video src="${escapeHtml(featured.mediaUrl)}" muted playsinline preload="metadata"></video>`
-                : `<img src="${escapeHtml(featured.mediaUrl)}" alt="${escapeHtml(featured.title)}">`)
-            : `<span class="spotlight-heart">💖</span>`;
+        const mediaHtml = m.thumbId
+            ? `<img src="/api/drive-media/${encodeURIComponent(m.thumbId)}?size=thumb" alt="${escapeHtml(m.title)}" loading="lazy" decoding="async">`
+            : `<span class="spotlight-heart">${m.isVideoOnly ? "&#9654;" : "&#128247;"}</span>`;
         spotEl.hidden = false;
         spotEl.innerHTML = `
-            <div class="spotlight-media">${mediaHtml}</div>
+            <div class="spotlight-polaroid">
+                <div class="spotlight-media">${mediaHtml}</div>
+                <div class="spotlight-polaroid-cap">${escapeHtml(m.dateLabel || m.chapterLabel)}</div>
+            </div>
             <div class="spotlight-copy">
-                <span class="spotlight-eyebrow">✨ Featured Memory • ${escapeHtml(activeMilestone ? activeMilestone.label : featured.dateLabel)}</span>
-                <h4>${escapeHtml(featured.title)}</h4>
-                <p class="spotlight-date">${escapeHtml(featured.dateLabel)}</p>
-                ${featured.description ? `<p class="spotlight-desc">${escapeHtml(featured.description)}</p>` : ""}
+                <span class="spotlight-eyebrow">Featured Moment · ${escapeHtml(m.chapterLabel)}</span>
+                <h4>${escapeHtml(m.title)}</h4>
+                <p class="spotlight-date">${escapeHtml(m.dateLabel || m.chapterLabel)} · ${escapeHtml(formatDriveCount(m.count, m.videos))}</p>
+                <div class="spotlight-cta-row">
+                    <button type="button" class="btn-secondary summary-jump-btn" id="btn-summary-jump">Jump to moment &rarr;</button>
+                    <span class="summary-step-indicator">${currentStep + 1} / ${steps}</span>
+                </div>
             </div>
         `;
+        const spotImg = spotEl.querySelector(".spotlight-media img");
+        if (spotImg) {
+            spotImg.addEventListener("error", () => {
+                const wrap = spotEl.querySelector(".spotlight-media");
+                if (wrap && !wrap.dataset.fallbackApplied) {
+                    wrap.dataset.fallbackApplied = "1";
+                    wrap.innerHTML = `<span class="spotlight-heart" title="Media unavailable">&#128247;</span>`;
+                }
+            }, { once: true });
+        }
+        const jumpBtn = spotEl.querySelector("#btn-summary-jump");
+        if (jumpBtn) {
+            jumpBtn.addEventListener("click", () => jumpToDriveMoment(m.chapterId, m.momentId));
+        }
     };
 
-    const updateStep = () => {
+    const updateStep = (scrollChip = false) => {
         const pct = Math.min(100, Math.round(((currentStep + 1) / steps) * 100));
         const fill = box.querySelector("#summary-progress-fill");
         if (fill) fill.style.width = `${pct}%`;
 
-        box.querySelectorAll(".summary-milestone").forEach((el, idx) => {
-            el.classList.toggle("active", idx === currentStep);
+        box.querySelectorAll(".summary-moment-chip").forEach((el, idx) => {
+            const active = idx === currentStep;
+            el.classList.toggle("active", active);
             el.classList.toggle("visited", idx < currentStep);
+            if (active && scrollChip) {
+                el.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+            }
         });
         renderSpotlight();
     };
@@ -2251,231 +2481,110 @@ function startScrapbookTimelineSummary(memories, forceReplay = false) {
 
     const scheduleAutoAdvance = () => {
         stopScrapbookSummary();
-        if (isPaused) return;
+        if (isPaused || steps <= 1) return;
         state.scrapbook.summaryTimer = setInterval(() => {
-            currentStep++;
-            if (currentStep >= steps) {
-                showScrapbookGallery();
-            } else {
-                updateStep();
-            }
+            currentStep = (currentStep + 1) % steps;
+            updateStep(false);
         }, stepMs);
     };
 
-    box.querySelector("#btn-enter-scrapbook").onclick = showScrapbookGallery;
-
     if (pauseBtn) {
-        pauseBtn.onclick = () => {
+        pauseBtn.addEventListener("click", () => {
             isPaused = !isPaused;
-            pauseBtn.textContent = isPaused ? "▶️ Resume" : "⏸️ Pause";
+            pauseBtn.textContent = isPaused ? "Resume" : "Pause";
             if (isPaused) {
                 stopScrapbookSummary();
             } else {
                 scheduleAutoAdvance();
             }
-        };
+        });
     }
 
     if (prevBtn) {
-        prevBtn.onclick = () => {
+        prevBtn.addEventListener("click", () => {
             currentStep = (currentStep - 1 + steps) % steps;
-            updateStep();
+            updateStep(true);
             scheduleAutoAdvance();
-        };
+        });
     }
 
     if (nextBtn) {
-        nextBtn.onclick = () => {
-            if (currentStep + 1 >= steps) {
-                showScrapbookGallery();
-            } else {
-                currentStep++;
-                updateStep();
-                scheduleAutoAdvance();
-            }
-        };
+        nextBtn.addEventListener("click", () => {
+            currentStep = (currentStep + 1) % steps;
+            updateStep(true);
+            scheduleAutoAdvance();
+        });
     }
 
-    box.querySelectorAll(".summary-milestone").forEach((el) => {
-        el.onclick = () => {
+    box.querySelectorAll(".summary-moment-chip").forEach(el => {
+        el.addEventListener("click", () => {
             const idx = parseInt(el.getAttribute("data-step"), 10);
             if (!isNaN(idx) && idx >= 0 && idx < steps) {
                 currentStep = idx;
-                updateStep();
+                updateStep(false);
                 scheduleAutoAdvance();
             }
-        };
+        });
     });
 
-    updateStep();
-    if (!isPaused || forceReplay && !prefersReducedMotion) {
+    updateStep(false);
+    if (!isPaused) {
         scheduleAutoAdvance();
     }
 }
 
-async function loadMemories() {
-    const summaryEl = document.querySelector("#scrapbook-timeline-summary");
-    const mainPageEl = document.querySelector("#scrapbook-main-page");
-    const grid = document.querySelector("#memories-grid");
+async function loadMemories(forceRefresh = false) {
     const loading = document.querySelector("#loading-memories");
-    const emptyState = document.querySelector("#empty-memories-state");
+    const summaryEl = document.querySelector("#scrapbook-timeline-summary");
+    const momentsEl = document.querySelector("#drive-moments-container");
+    const emptyEl = document.querySelector("#empty-memories-state");
+    const refreshBtn = document.querySelector("#btn-drive-refresh");
 
     stopScrapbookSummary();
-    if (summaryEl) summaryEl.hidden = true;
-    if (mainPageEl) mainPageEl.hidden = false;
     if (loading) loading.style.display = "flex";
-    if (grid) grid.hidden = true;
-    if (emptyState) emptyState.hidden = true;
+    if (summaryEl) summaryEl.hidden = true;
+    if (momentsEl) momentsEl.hidden = true;
+    if (emptyEl) emptyEl.hidden = true;
+    if (refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.classList.add("spinning");
+    }
 
     try {
-        const response = await fetch("/api/memories");
-        if (!response.ok) throw new Error("Could not download memory cards.");
-        state.scrapbook.memories = await response.json();
+        const res = forceRefresh
+            ? await fetch("/api/drive/refresh", { method: "POST" })
+            : await fetch("/api/drive/manifest");
+        if (!res.ok) throw new Error("Could not load Drive scrapbook.");
+        const manifest = await res.json();
+        state.scrapbook.driveManifest = manifest;
 
         if (loading) loading.style.display = "none";
-        startScrapbookTimelineSummary(state.scrapbook.memories);
+        updateDriveSyncBadge(manifest);
+        startScrapbookTimelineSummary(manifest);
+        renderDriveChapters(manifest);
 
-        if (typeof explainPageWithGuardian === "function") {
+        if (state.currentTab === "scrapbook" && typeof explainPageWithGuardian === "function") {
             explainPageWithGuardian("scrapbook", {
-                memory_count: state.scrapbook.memories.length
+                memory_count: manifest.total_items || 0
             });
         }
     } catch (err) {
         if (loading) loading.style.display = "none";
+        if (emptyEl) {
+            emptyEl.hidden = false;
+            const t = document.querySelector("#empty-memories-title");
+            const d = document.querySelector("#empty-memories-desc");
+            if (t) t.textContent = "Could not load scrapbook";
+            if (d) d.textContent = err.message || "Please try refreshing in a moment.";
+        }
         if (typeof showStatus === "function") {
             showStatus(err.message, true);
         }
-    }
-}
-
-function renderDateFilterPills() {
-    const container = document.querySelector("#date-pills-list");
-    container.replaceChildren();
-
-    const months = new Set();
-    state.scrapbook.memories.forEach(m => {
-        if (!m.date) return;
-
-        // If inside Year Chamber, only collect months that match the selected year
-        if (state.selectedYear && !m.date.startsWith(state.selectedYear)) {
-            return;
+    } finally {
+        if (refreshBtn) {
+            refreshBtn.disabled = false;
+            refreshBtn.classList.remove("spinning");
         }
-
-        const parts = m.date.split("-");
-        if (parts.length >= 2) {
-            months.add(`${parts[0]}-${parts[1]}`); // YYYY-MM
-        }
-    });
-
-    const sortedMonths = Array.from(months).sort().reverse();
-
-    const allPill = document.createElement("div");
-    allPill.className = `date-pill ${state.scrapbook.currentFilter === "all" ? "active" : ""}`;
-    allPill.textContent = state.selectedYear ? `All ${state.selectedYear} 💖` : "All Dates 💖";
-    allPill.onclick = () => {
-        state.scrapbook.currentFilter = "all";
-        document.querySelectorAll(".date-pill").forEach(p => p.classList.remove("active"));
-        allPill.classList.add("active");
-        renderMemoriesGrid();
-    };
-    container.appendChild(allPill);
-
-    sortedMonths.forEach(mKey => {
-        const pill = document.createElement("div");
-        pill.className = `date-pill ${state.scrapbook.currentFilter === mKey ? "active" : ""}`;
-
-        const parts = mKey.split("-");
-        const yr = parts[0];
-        const mn = MONTH_NAMES[parts[1]] || parts[1];
-        pill.textContent = `${mn} ${yr}`;
-
-        pill.onclick = () => {
-            state.scrapbook.currentFilter = mKey;
-            document.querySelectorAll(".date-pill").forEach(p => p.classList.remove("active"));
-            pill.classList.add("active");
-            renderMemoriesGrid();
-        };
-
-        container.appendChild(pill);
-    });
-}
-
-function renderMemoriesGrid() {
-    const grid = document.querySelector("#memories-grid");
-    const emptyState = document.querySelector("#empty-memories-state");
-    grid.replaceChildren();
-
-    let list = state.scrapbook.memories;
-
-    // 1. Filter by Chamber Year if active
-    if (state.selectedYear) {
-        list = list.filter(m => m.date && m.date.startsWith(state.selectedYear));
-    }
-
-    // 2. Filter by month pill
-    if (state.scrapbook.currentFilter !== "all") {
-        list = list.filter(m => m.date && m.date.startsWith(state.scrapbook.currentFilter));
-    }
-
-    if (list.length === 0) {
-        grid.hidden = true;
-        emptyState.hidden = false;
-        return;
-    }
-
-    emptyState.hidden = true;
-    grid.hidden = false;
-
-    list.forEach((m, idx) => {
-        const card = document.createElement("article");
-        card.className = "polaroid-card";
-
-        const rot = (idx % 2 === 0 ? 1 : -1) * (1 + (idx % 3));
-        card.style.setProperty("--rotation", `${rot}deg`);
-
-        const isVideo = m.photo_filename?.toLowerCase().endsWith(".mov") || m.photo_filename?.toLowerCase().endsWith(".mp4");
-
-        let mediaTag = `<div class="empty-heart" style="padding: 60px 0; font-size:2.5rem;">❤️</div>`;
-        if (m.photo_filename) {
-            const url = `/api/media/${encodeURIComponent(m.photo_filename)}`;
-            mediaTag = isVideo
-                ? `<video src="${escapeHtml(url)}" controls preload="metadata"></video>`
-                : `<img src="${escapeHtml(url)}" alt="${escapeHtml(m.title)}" loading="lazy" decoding="async">`;
-        }
-
-        const dateObj = new Date(m.date);
-        const formatOptions = { year: 'numeric', month: 'long', day: 'numeric' };
-        const displayDate = isNaN(dateObj.getTime()) ? m.date : dateObj.toLocaleDateString('en-US', formatOptions);
-
-        card.innerHTML = `
-            <div class="polaroid-tape"></div>
-            <div class="polaroid-frame">
-                ${mediaTag}
-            </div>
-            <div class="polaroid-label">
-                <h3 class="polaroid-title">${escapeHtml(m.title)}</h3>
-                <div class="polaroid-date">${escapeHtml(displayDate)}</div>
-                ${m.description ? `<p class="polaroid-desc">${escapeHtml(m.description)}</p>` : ""}
-            </div>
-            <button class="polaroid-delete-btn" title="Delete Memory" onclick="deleteMemory(${Number(m.id)})">&times;</button>
-        `;
-
-        grid.appendChild(card);
-    });
-}
-
-async function deleteMemory(id) {
-    if (!confirm("Are you sure you want to delete this Polaroid memory card?")) return;
-
-    showStatus("Removing scrapbook card...");
-    try {
-        const res = await fetch(`/api/memories/delete?id=${id}`, { method: "POST" });
-        if (!res.ok) throw new Error("Could not delete memory.");
-
-        showStatus("Scrapbook card removed successfully.");
-        loadMemories();
-    } catch (err) {
-        showStatus(err.message, true);
     }
 }
 
@@ -2514,19 +2623,44 @@ async function loadGrowthNotebook() {
     content.hidden = true;
 
     try {
-        const data = await fetchJsonCached("/api/growth");
+        const yearQuery = state.selectedYear ? `?year=${encodeURIComponent(state.selectedYear)}` : "";
+        const growthUrl = `/api/growth${yearQuery}`;
+        const data = await fetchJsonCached(growthUrl);
 
         entries.replaceChildren();
 
         const md = data.ai_growth || "";
+        const isWarming = data.meta && data.meta.status === "warming";
+        if (isWarming) {
+            // Do not keep a partial/warming response pinned in client cache
+            delete state.endpointCache[growthUrl];
+        }
         if (!md.trim()) {
-            entries.textContent = "Your notebook is currently empty. Start importing your chat memory to discover relationship lessons.";
+            entries.textContent = isWarming
+                ? "Your Growth Notebook notes are still warming up. Please check back in a moment."
+                : "Your notebook is currently empty. Start importing your chat memory to discover relationship lessons.";
         } else {
             entries.innerHTML = parseGrowthMarkdown(md);
+            const closing = String(data.closing_note || "").trim();
+            if (closing) {
+                const noteWrap = document.createElement("div");
+                noteWrap.className = "growth-closing-note";
+                const heading = document.createElement("h3");
+                heading.textContent = `Looking Back on ${state.selectedYear || "Our Year"}`;
+                const bodyText = closing.replace(/^looking back on [^\n]+\n+/i, "").trim();
+                const p = document.createElement("p");
+                p.textContent = bodyText;
+                noteWrap.append(heading, p);
+                entries.appendChild(noteWrap);
+            }
         }
 
         loading.style.display = "none";
         content.hidden = false;
+        if (state.currentTab === "growth") {
+            const entryCount = entries.querySelectorAll("h3").length;
+            explainPageWithGuardian("growth", { entry_count: entryCount });
+        }
     } catch (err) {
         showStatus(err.message, true);
         loading.style.display = "none";
@@ -2630,7 +2764,34 @@ function parseGrowthMarkdown(markdownText) {
                 html += "</ul>";
                 inList = false;
             }
-            html += `<p style="margin-bottom: 14px;">${parseInlineMarkdown(trimmed)}</p>`;
+            const plainLower = trimmed.toLowerCase();
+            if (/^the\s+moment\s*:/i.test(trimmed)) {
+                const body = trimmed.replace(/^the\s+moment\s*:\s*/i, "");
+                html += `<p class="growth-moment-line"><strong>The moment:</strong> ${parseInlineMarkdown(body)}</p>`;
+            } else if (/^from\s+our\s+chat\s*:/i.test(trimmed)) {
+                const body = trimmed.replace(/^from\s+our\s+chat\s*:\s*/i, "");
+                html += `<p class="growth-chat-quote"><strong>From our chat:</strong> <span class="quote-italic">${parseInlineMarkdown(body)}</span></p>`;
+            } else if (/^how\s+we\s+found\s+our\s+way\s+back\s*:/i.test(trimmed)) {
+                const body = trimmed.replace(/^how\s+we\s+found\s+our\s+way\s+back\s*:\s*/i, "");
+                html += `<p class="growth-repair-line"><strong>How we found our way back:</strong> ${parseInlineMarkdown(body)}</p>`;
+            } else if (/^note\s+to\s+keep\s*:/i.test(trimmed)) {
+                const body = trimmed.replace(/^note\s+to\s+keep\s*:\s*/i, "");
+                html += `<div class="lesson-block growth-note-block"><strong>Note to keep:</strong> ${parseInlineMarkdown(body)}</div>`;
+            } else if (/^context\s*\/?\s*receipt\s*:/i.test(trimmed)) {
+                const body = trimmed.replace(/^context\s*\/?\s*receipt\s*:\s*/i, "");
+                html += `<p class="receipt-block"><strong>Context / Receipt:</strong> ${parseInlineMarkdown(body)}</p>`;
+            } else if (/^what fakhri didn't like\s*:/i.test(trimmed) || /^what fakhri did not like\s*:/i.test(trimmed)) {
+                const body = trimmed.replace(/^what fakhri (?:didn't|did not) like\s*:\s*/i, "");
+                html += `<p style="margin-bottom: 8px;"><strong>What Fakhri didn't like:</strong> <span class="highlight-fakhri">${parseInlineMarkdown(body)}</span></p>`;
+            } else if (/^what ciciiii didn't like\s*:/i.test(trimmed) || /^what ciciiii did not like\s*:/i.test(trimmed)) {
+                const body = trimmed.replace(/^what ciciiii (?:didn't|did not) like\s*:\s*/i, "");
+                html += `<p style="margin-bottom: 8px;"><strong>What Ciciiii didn't like:</strong> <span class="highlight-ciciiii">${parseInlineMarkdown(body)}</span></p>`;
+            } else if (/^our lesson\s*(?:&|and)\s*reminder\s*:/i.test(trimmed) || /^lesson\s*:/i.test(plainLower)) {
+                const body = trimmed.replace(/^(?:our lesson\s*(?:&|and)\s*reminder|lesson)\s*:\s*/i, "");
+                html += `<div class="lesson-block"><strong>Our Lesson &amp; Reminder:</strong> ${parseInlineMarkdown(body)}</div>`;
+            } else {
+                html += `<p style="margin-bottom: 14px;">${parseInlineMarkdown(trimmed)}</p>`;
+            }
         }
     }
 
@@ -2669,7 +2830,9 @@ async function loadArenaData() {
         console.error("Could not construct personality metrics grids.");
     }
 
-    explainPageWithGuardian("arena");
+    if (state.currentTab === "arena") {
+        explainPageWithGuardian("arena");
+    }
 }
 
 function renderPredefinedTraits(data) {
@@ -2753,6 +2916,12 @@ async function loadTimeline() {
     const list = document.querySelector("#timeline-items");
 
     const timelineLine = container.querySelector(".timeline-line");
+    const subtitleEl = document.querySelector("#timeline-subtitle");
+    if (subtitleEl) {
+        subtitleEl.textContent = state.selectedYear
+            ? `Real messages we kept from ${state.selectedYear} — our sweet chapters, cozy anchors, and milestones.`
+            : "Real messages we kept — our sweet chapters, cozy anchors, and milestones.";
+    }
 
     loading.style.display = "flex";
     container.hidden = true;
@@ -2787,8 +2956,8 @@ async function loadTimeline() {
                 card.innerHTML = `
                     <div class="timeline-date">${escapeHtml(item.date)}</div>
                     <h3>${escapeHtml(item.title)}</h3>
-                    <div class="timeline-meta">👤 Key Person: ${escapeHtml(item.sender || "Both")}</div>
                     ${item.snippet ? `<blockquote class="timeline-snippet">“${escapeHtml(item.snippet)}”</blockquote>` : ""}
+                    <div class="timeline-meta">— ${escapeHtml(item.sender || "Both")}</div>
                     <p class="timeline-reflection">${escapeHtml(item.reflection)}</p>
                 `;
 
@@ -2797,12 +2966,14 @@ async function loadTimeline() {
             });
         }
 
-        explainPageWithGuardian("timeline", {
-            milestone_count: filteredItems.length
-        });
-
         loading.style.display = "none";
         container.hidden = false;
+
+        if (state.currentTab === "timeline") {
+            explainPageWithGuardian("timeline", {
+                milestone_count: filteredItems.length
+            });
+        }
     } catch (err) {
         showStatus(err.message, true);
         loading.style.display = "none";

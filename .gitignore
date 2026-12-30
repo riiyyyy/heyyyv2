@@ -15,3 +15,7 @@ fin letter.png
 fin2letter.png
 sealed_letter*.png
 *.log
+eternal-calling-*.json
+service-account*.json
+*service_account*.json
+*-credentials.json
